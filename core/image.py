@@ -7,6 +7,7 @@
   python dc_image.py                  # B15
   python dc_image.py --mode both      # B15 + R15 合并（上下双表）
   python dc_image.py --mode b30
+  python dc_image.py --mode b50
   python dc_image.py --mode ap30
   python dc_image.py --mode both --out out/ratio.png
 """
@@ -535,6 +536,13 @@ def build(player, mode="b15", lv=12):
         sections = [("B30 战力分析",
                      "战力前 30 首 · 仅官谱 · 共 %d 首" % len(songs), songs)]
         title_mode = "b30"
+    elif mode == "b50":
+        songs = player.best(50)
+        top = max([s["rating"] for s in songs] + [1])
+        row_h = 34
+        sections = [("B50 战力分析",
+                     "战力前 50 首 · 仅官谱 · 共 %d 首" % len(songs), songs)]
+        title_mode = "b50"
     else:
         songs = player.ap(30)
         top = max([s["rating"] for s in songs] + [1])
@@ -591,7 +599,7 @@ def main():
     except Exception:  # noqa: BLE001
         pass
     ap = argparse.ArgumentParser(description="生成舞立方战力分析图")
-    ap.add_argument("--mode", default="b15", choices=["b15", "b30", "ap30", "both", "level"])
+    ap.add_argument("--mode", default="b15", choices=["b15", "b30", "b50", "ap30", "both", "level"])
     ap.add_argument("--lv", type=int, default=12, help="mode=level 时的定数（1-20）")
     ap.add_argument("--out", default="")
     args = ap.parse_args()

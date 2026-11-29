@@ -135,6 +135,7 @@ quit_ = on_command("舞立方退出", aliases={"dcquit"}, priority=5)
 mydc = on_command("mydc", aliases={"个人信息"}, priority=5)
 myrt = on_command("myrt", aliases={"战力分析"}, priority=5)
 myrtb30 = on_command("myrtb30", aliases={"战力分析b30"}, priority=5)
+myrtb50 = on_command("myrtb50", aliases={"战力分析b50"}, priority=5)
 myrtap30 = on_command("myrtap30", aliases={"战力分析ap30"}, priority=5)
 song = on_command("曲目", aliases={"查歌", "song", "音乐"}, priority=5)
 export = on_command("导出成绩", aliases={"dcxlsx", "成绩导出"}, priority=5)
@@ -163,6 +164,11 @@ async def _(bot: Bot, event: MessageEvent):
 @myrtb30.handle()
 async def _(bot: Bot, event: MessageEvent):
     await _emit(bot, event, get_service(bot).ratio(_ctx(event, event.get_plaintext()), "b30"))
+
+
+@myrtb50.handle()
+async def _(bot: Bot, event: MessageEvent):
+    await _emit(bot, event, get_service(bot).ratio(_ctx(event, event.get_plaintext()), "b50"))
 
 
 @myrtap30.handle()

@@ -12,14 +12,16 @@
   ReplyTextItem       游玩次数等统计
   GetValidMusicList   曲库与定数
 
-战力公式（社区实现，见 ref_plugin/utils.py::compute_rating）：
-  单曲战力 = f(定数, ACC)  —— 100% 时 (定数+2)*100，按 98/95/90/85/80/75/70 分档线性插值
-  总战力   = 最佳 15 首单曲战力的平均值（官方口径有细微差异，见 README）
+战力公式（2026-11-29 用 9313 条真实成绩对齐官方）：
+  单曲战力（浮点）= 按 ACC 分段的线性函数（>98 / >95 / >90 三段 + 90 以下一条直线）
+  显示战力 = int(单曲战力)（去尾）；定数 0 或 ≥21 时恒为 0
+  总战力 LvRatio ≈ 最佳 15 首单曲战力的平均值
 
 用法：
   python dc_client.py info
   python dc_client.py b15 [--all]
   python dc_client.py b30 [--all]
+  python dc_client.py b50 [--all]
   python dc_client.py ap30
   python dc_client.py recent
   python dc_client.py history [--csv]
@@ -70,6 +72,31 @@ def _atomic_write_json(path, data):
 def set_music_library_path(path):
     global MUSIC_LIB_PATH
     MUSIC_LIB_PATH = str(path) if path else None
+
+
+def _time_key(value):
+    """游玩时间 -> 可比较的 datetime。
+
+    接口目前返回 'YYYY-MM-DD HH:MM:SS'（实测 3613 条格式统一），但直接按字符串
+    排会依赖「格式永远不变」这个假设，所以解析成时间戳再比。解析不了排最后。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return datetime.min
+    # 先试 ISO 解析，能吃掉 'T' 分隔、带毫秒这些变体
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
+                "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return datetime.min
+
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -167,12 +194,22 @@ class Api:
 
 
 # ---------------------------------------------------------------- 战力公式
-def compute_rating(level, acc):
-    """level=定数(1-20)，acc=达成率(0-100)。返回单曲战力。"""
-    acc_int = max(0, min(int(round(acc * 100)), 10000))
+def compute_rating_exact(level, acc):
+    """level=定数(1-20)，acc=达成率(0-100)。返回未取整的单曲战力。
+
+    定数 0 或 ≥21 时恒为 0。分段与官方一致：>98 / >95 / >90 三段线性，
+    ≤90 是一条直线（斜率 20·min(定数,19)/19），70% 以下按 0 处理。
+
+    ACC 不量化，直接吃浮点：精度只受调用方给的 acc 限制（官方两位小数或
+    「分数÷物量」的浮点值）。显示时再 int() 去尾，与官方整数战力一致。
+    """
+    try:
+        acc = max(0.0, min(float(acc), 100.0))
+    except (TypeError, ValueError):
+        acc = 0.0
     if level < 1 or level > 20:
-        return 0
-    # 定数上限按 19 归一（30 号之后的曲目有定数 20 的谱面）
+        return 0.0
+    # 定数上限按 19 归一（定数 20 的谱面斜率也按 19 算）
     k = max(0.0, 19.0 - level) / 19.0
     b = [
         (level + 2) * 100.0,
@@ -184,25 +221,30 @@ def compute_rating(level, acc):
         (level - 4 + 3 * k) * 100.0,
         (level - 5 + 4 * k) * 100.0,
     ]
-    if acc_int == 10000:
+    if acc >= 100.0:
         base, off = b[0], 0.0
-    elif acc_int >= 9800:
-        base, off = b[1], (acc_int - 9800) / 200.0 * 100
-    elif acc_int >= 9500:
-        base, off = b[2], (acc_int - 9500) / 300.0 * 100
-    elif acc_int >= 9000:
-        base, off = b[3], (acc_int - 9000) / 500.0 * 100
-    elif acc_int >= 8500:
-        base, off = b[4], (acc_int - 8500) / 500.0 * (b[3] - b[4])
-    elif acc_int >= 8000:
-        base, off = b[5], (acc_int - 8000) / 500.0 * (b[4] - b[5])
-    elif acc_int >= 7500:
-        base, off = b[6], (acc_int - 7500) / 500.0 * (b[5] - b[6])
-    elif acc_int >= 7000:
-        base, off = b[7], (acc_int - 7000) / 500.0 * (b[6] - b[7])
+    elif acc >= 98.0:
+        base, off = b[1], (acc - 98.0) / 2.0 * 100
+    elif acc >= 95.0:
+        base, off = b[2], (acc - 95.0) / 3.0 * 100
+    elif acc >= 90.0:
+        base, off = b[3], (acc - 90.0) / 5.0 * 100
+    elif acc >= 85.0:
+        base, off = b[4], (acc - 85.0) / 5.0 * (b[3] - b[4])
+    elif acc >= 80.0:
+        base, off = b[5], (acc - 80.0) / 5.0 * (b[4] - b[5])
+    elif acc >= 75.0:
+        base, off = b[6], (acc - 75.0) / 5.0 * (b[5] - b[6])
+    elif acc >= 70.0:
+        base, off = b[7], (acc - 70.0) / 5.0 * (b[6] - b[7])
     else:
         base, off = 0.0, 0.0
-    return int(base + off)
+    return base + off
+
+
+def compute_rating(level, acc):
+    """单曲战力，取整（显示用）。"""
+    return int(compute_rating_exact(level, acc))
 
 
 def grade_of(acc, miss):
@@ -224,6 +266,7 @@ class Player:
         self._scores = None
         self._lib_index = None
         self._lib_categories = None
+        self._volumes = None
         self._info = None
 
     def lib_lookup(self, music_id, level):
@@ -245,6 +288,40 @@ class Player:
                 pass
             self._lib_index = idx
         return self._lib_index.get((int(music_id or 0), int(level or 0)))
+
+    def _volume_map(self):
+        """曲库物量索引：{(MusicID, MusicLevNew): MusicCombo}。"""
+        if self._volumes is None:
+            idx = {}
+            try:
+                for s in self.music_library():
+                    mid = str(s.get("MusicID"))
+                    for it in s.get("MusicItemList") or []:
+                        try:
+                            idx[(mid, int(it.get("MusicLevNew", 0)))] = int(
+                                it.get("MusicCombo", 0) or 0
+                            )
+                        except (TypeError, ValueError):
+                            continue
+            except Exception:  # noqa: BLE001
+                pass
+            self._volumes = idx
+        return self._volumes
+
+    def float_acc(self, music_id, level_type, score, acc):
+        """浮点 ACC = 分数 ÷ 物量 ÷ 100，取值 0..1。
+
+        官方 PlayerPercent 只有 0.01% 精度，同一战力会大量并列；分数是整数、
+        物量已知时能精确到约 0.001%。AP 时恒为 1，并列交给时间键处理。
+        物量缺失（或为 0）时退回官方 ACC，保证排序仍可进行。
+        """
+        try:
+            volume = self._volume_map().get((str(music_id), int(level_type)), 0)
+            if volume > 0:
+                return float(int(score or 0)) / (volume * 100.0)
+        except (TypeError, ValueError):
+            pass
+        return float(acc or 0) / 100.0
 
     def _level_name(self, music_id, level, lev, old):
         """成绩难度名：优先按曲库里的 MusicLevNew 判定，回退到记录自带的值。"""
@@ -369,6 +446,8 @@ class Player:
                         lv = int(r.get("MusicRank", 0))
                         pct = int(r.get("PlayerPercent", 0))
                         acc = pct / 100.0
+                        score = int(r.get("PlayerScore", 0))
+                        far = self.float_acc(song.get("MusicID"), lev, score, acc)
                         old = r.get("MusicLevOld")
                         out.append({
                             "musicId": song.get("MusicID"),
@@ -381,11 +460,14 @@ class Player:
                             "diff": int(old) if old is not None else -1,
                             "level": lv,
                             "acc": acc,
-                            "score": int(r.get("PlayerScore", 0)),
+                            "float_acc": far,
+                            "score": score,
                             "combo": int(r.get("ComboCount", 0)),
                             "miss": int(r.get("PlayerMiss", 0)),
                             "time": r.get("RecordTime"),
                             "rating": compute_rating(lv, acc),
+                            # 排序用：拿浮点 ACC 还原精确战力（比官方两位小数更细）
+                            "rating_exact": compute_rating_exact(lv, far * 100.0),
                             "grade": grade_of(acc, int(r.get("PlayerMiss", 0))),
                         })
         self._scores = out
@@ -449,7 +531,24 @@ class Player:
         return pick.get("LevelGrade"), pick.get("LevelPoint")
 
     def best(self, n=15):
-        return sorted(self.official(), key=lambda x: -x["rating"])[:n]
+        """战力榜：浮点战力倒序 → 浮点 ACC 倒序 → 定数倒序 → 游玩时间倒序。
+
+        主键用未取整的战力（`rating_exact`）：显示同为 2000 的「19 级 98.001%」
+        和「18 级 AP」靠浮点 ACC 分不出来，靠精确战力才能排对。
+        时间是 datetime 没法取负：先按时间倒序排一次，再用稳定排序按前三键排，
+        同组内自然保持时间倒序。
+        """
+        ordered = sorted(
+            self.official(), key=lambda s: _time_key(s.get("time")), reverse=True
+        )
+        return sorted(
+            ordered,
+            key=lambda s: (
+                -s["rating_exact"],
+                -s["float_acc"],
+                -int(s.get("level") or 0),
+            ),
+        )[:n]
 
     def ap(self, n=30):
         aps = [s for s in self.official() if s["grade"] == "AP"]
@@ -1045,9 +1144,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info")
     sub.add_parser("ratio")
-    for name in ("b15", "b30", "recent", "export"):
+    for name in ("b15", "b30", "b50", "recent", "export"):
         sp = sub.add_parser(name)
-        if name in ("b15", "b30"):
+        if name in ("b15", "b30", "b50"):
             sp.add_argument("--all", action="store_true", help="包含自制谱")
         if name == "export":
             sp.add_argument("--out", default="out")
@@ -1075,8 +1174,8 @@ def main():
         show_info(p)
     elif args.cmd == "ratio":
         show_ratio(p)
-    elif args.cmd in ("b15", "b30"):
-        n = 15 if args.cmd == "b15" else 30
+    elif args.cmd in ("b15", "b30", "b50"):
+        n = {"b15": 15, "b30": 30, "b50": 50}[args.cmd]
         pool = p.scores() if args.all else p.official()
         songs = sorted(pool, key=lambda x: -x["rating"])[:n]
         show_songs("%s 战力前 %d" % (args.cmd.upper(), n), songs,

@@ -11,6 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from .client import _time_key
 from .safe import safe_cell
 
 DEFAULT_EXPORT_DIR = ""
@@ -41,42 +42,19 @@ def _disp_width(value):
     return w
 
 
-def _time_key(value):
-    """游玩时间 -> 可比较的 datetime。
-
-    接口目前返回 'YYYY-MM-DD HH:MM:SS'（实测 3613 条格式统一），但直接按字符串
-    排会依赖「格式永远不变」这个假设，所以解析成时间戳再比。解析不了排最后。
-    """
-    text = str(value or "").strip()
-    if not text:
-        return datetime.min
-    # 先试 ISO 解析，能吃掉 'T' 分隔、带毫秒这些变体
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
-                "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-    return datetime.min
-
-
 def _sort_scores(scores):
-    """导出排序：定数倒序 → ACC 倒序 → 分数倒序 → 游玩时间倒序。
+    """导出排序：定数倒序 → 浮点 ACC 倒序 → 游玩时间倒序。
 
-    后两键用两次排序实现，因为时间是 datetime 没法取负：
-    先按时间戳倒序，再用稳定排序按前三个键排，同组内自然保持时间倒序。
+    时间键用两次排序实现（datetime 没法取负）：先按时间倒序，再用稳定排序按
+    定数、浮点 ACC 排，同组内自然保持时间倒序。
     """
     ordered = sorted(scores, key=lambda s: _time_key(s.get("time")), reverse=True)
     return sorted(
         ordered,
         key=lambda s: (
             -int(s.get("level") or 0),
-            -float(s.get("acc") or 0),
-            -int(s.get("score") or 0),
+            -float(s.get("float_acc") if s.get("float_acc") is not None
+                   else float(s.get("acc") or 0) / 100.0),
         ),
     )
 

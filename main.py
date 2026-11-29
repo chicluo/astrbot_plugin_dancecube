@@ -5,6 +5,7 @@
   /mydc        —— 个人信息图（积分 / 全连率 / 全国排名 / 金币 / 游玩次数 / 天梯）
   /myrt        —— B15 + R15 战力分析图
   /myrtb30     —— B30 战力分析图
+  /myrtb50     —— B50 战力分析图
   /myrtap30    —— AP30 战力分析图
   /曲目        —— 曲库查询 / 官谱全表 / 自制谱全表
   /曲库补全    —— 批量探测缺时长/码率的自制谱（仅主控）；期间单曲查询会提示稍后再试
@@ -275,6 +276,11 @@ class DanceCube(star.Star):
     @filter.command("myrtb30", alias={"战力分析b30"})
     async def myrtb30(self, event: AstrMessageEvent):
         async for r in self._emit(event, self.service.ratio(self._ctx(event), "b30")):
+            yield r
+
+    @filter.command("myrtb50", alias={"战力分析b50"})
+    async def myrtb50(self, event: AstrMessageEvent):
+        async for r in self._emit(event, self.service.ratio(self._ctx(event), "b50")):
             yield r
 
     @filter.command("myrtap30", alias={"战力分析ap30"})
