@@ -806,21 +806,31 @@ class DanceCubeService:
         await self._notify(ctx, [Text(text)])
 
     async def push_toggle(self, ctx: RequestContext, arg: str = ""):
-        """打开/关闭/查看本群的谱面更新推送（开关仅主控可用）。"""
+        """打开/关闭/查看当前会话的谱面更新推送。
+
+        权限按场景分：群聊要有权限才开（一个人能把整个群塞满推送），
+        私聊谁都能开自己的——只影响他自己，没有理由拦。
+        """
         low = (arg or "").strip().lower()
+        group = bool(ctx.is_group)
+        where = "本群" if group else "你"
+        if not self.allowed(ctx):
+            return
         if low in ("开", "on", "开启", "打开", "订阅"):
-            if not self._is_owner(ctx):
-                yield Text("只有主控可以开启谱面推送。")
+            if group and not self._is_owner(ctx):
+                yield Text("只有主控可以给本群开启谱面推送；私聊里可以直接开。")
                 return
             if not ctx.origin:
                 yield Text("拿不到会话标识，开启失败。")
                 return
             self._push.set_enabled(ctx.origin, True)
-            yield Text("已开启谱面更新推送：每天 08:00 有更新时发送到这里。")
+            yield Text(
+                "%s已开启谱面更新推送：每天 08:00 有更新时发送到这里。" % where
+            )
             return
         if low in ("关", "off", "关闭", "退订"):
-            if not self._is_owner(ctx):
-                yield Text("只有主控可以关闭谱面推送。")
+            if group and not self._is_owner(ctx):
+                yield Text("只有主控可以关闭本群的谱面推送；私聊里可以直接关。")
                 return
             if self._push.set_enabled(ctx.origin, False):
                 yield Text("已关闭谱面更新推送。")
@@ -828,9 +838,14 @@ class DanceCubeService:
                 yield Text("这里本来就没开推送。")
             return
         if self._push.is_enabled(ctx.origin):
-            yield Text("本群已开启谱面更新推送（每天 08:00，有更新才发）。")
+            yield Text("%s已开启谱面更新推送（每天 08:00，有更新才发）。" % where)
         else:
-            yield Text("本群未开启谱面更新推送。主控可用「/曲目推送 开」开启。")
+            hint = (
+                "主控可用「/曲目推送 开」开启。"
+                if group
+                else "发「/曲目推送 开」就能开。"
+            )
+            yield Text("%s未开启谱面更新推送。%s" % (where, hint))
 
     # ------------------------------------------------------------ 生命周期
     def _ensure_music_cache(self, bundled_dir):
@@ -901,9 +916,16 @@ class DanceCubeService:
 
                 # 2) 今天该推送了吗
                 if prog["pushed"] != today and now.hour >= 8:
-                    await self._push_pending()
-                    # 有没有内容都要记进度，否则整天每分钟都会重试
-                    self._push.set_progress("pushed", today)
+                    # 只有真的推出去了才记进度；全部失败时 _push_pending 会保留
+                    # pending，这里不写 pushed，下一分钟自动重试
+                    if await self._push_pending():
+                        self._push.set_progress("pushed", today)
+                        self.logger.info("[dancecube] 今日曲库推送已完成")
+                    else:
+                        # 留个痕：否则「框架静默 skip」和「根本没跑」在日志里分不清
+                        self.logger.info(
+                            "[dancecube] 今日曲库推送未完成，%d 秒后重试", 60
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -996,24 +1018,36 @@ class DanceCubeService:
         return "\n".join(lines)
 
     async def _push_pending(self):
-        """把早八该发的变更推给所有已开启的会话，推完即清。"""
+        """把早八该发的变更推给所有已开启的会话，推完即清。
+
+        返回 True 表示可以记「今天推过了」；返回 False 表示还该重试
+        （没配置 notifier、没有订阅目标、或者全部会话都失败）。
+
+        已知限制（qq_official 平台，2026-11-27 实测）：
+        框架的 `send_by_session` 对群聊要求「会话 scene 已缓存 + 有 msg_id」，
+        而这个缓存原本只在收到群消息时才填充。AstrBot 4.29.4 起
+        `remember_session_scene()` 是公开方法，`main.py` 的 `_ensure_push_scene`
+        会在推送前把它补上，所以重启后群里没人说话也能推；补不上时
+        调度循环仍会每分钟重试一次。
+        """
         if not self.notifier:
             self.logger.warning("[dancecube] 没有配置 notifier，曲库更新无法推送")
-            return
+            return False
         # 先看有没有内容，别白跑一趟 take_pending（它会把 pending 清掉）
         pending = self._push.peek_pending()
         if not pending:
-            return
+            return True  # 没内容也算「今天这件事做完了」
         targets = self._push.enabled_targets()
         if not targets:
             # 没人订阅：不清 pending，等有人开了再推
             self.logger.info("[dancecube] 有曲库变更但没有已开启的会话，暂不推送")
-            return
+            return True
 
         pending = self._push.take_pending()
         if not pending:
-            return
+            return True
         text = self._format_changes(pending)
+        sent = 0
         failed = 0
         for t in targets:
             umo = str(t.get("umo") or "").strip()
@@ -1021,15 +1055,26 @@ class DanceCubeService:
                 continue
             try:
                 await self.notifier(RequestContext(user_id="", origin=umo), [Text(text)])
+                sent += 1
             except Exception as e:  # noqa: BLE001
                 failed += 1
-                self.logger.warning("[dancecube] 推送失败（%s）：%s", umo, e)
-        if failed == len(targets):
-            # 全部失败：保留变更，下次早八再试，避免一口气全丢
+                self.logger.warning("[dancecube] 推送失败（%s）：%s", umo, safe_error(e))
+        # 用「真的发出去了几个」判断，不能用 len(targets)：那是目标数，不是成功数，
+        # 部分失败也会报「推送到 N 个会话」；umo 为空的目标更是既不发也不算失败。
+        if not sent:
+            # 一个都没出去：保留变更，下次再试，避免一口气全丢
             self._push.save_pending(pending)
-            self.logger.warning("[dancecube] 全部推送失败，变更保留到下次")
-            return
-        self.logger.info("[dancecube] 曲库更新已推送到 %d 个会话", len(targets))
+            self.logger.warning(
+                "[dancecube] 全部推送失败（%d 个目标），变更保留到下次重试", failed
+            )
+            return False
+        if failed:
+            self.logger.info(
+                "[dancecube] 曲库更新已推送到 %d 个会话（%d 个失败）", sent, failed
+            )
+        else:
+            self.logger.info("[dancecube] 曲库更新已推送到 %d 个会话", sent)
+        return True
 
     def terminate(self):
         if self._sched_task is not None:

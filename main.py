@@ -102,7 +102,107 @@ class DanceCube(star.Star):
 
         if not ctx.origin:
             return
-        await self.context.send_message(ctx.origin, chain)
+        # send_message 在找不到平台时返回 False 而不抛异常（框架 star/context.py
+        # 只打一条 WARN）。冷启动补推时平台还没注册完，就会落到这个分支——
+        # 必须把 False 当成失败抛出去，否则上层会以为推成功了，进度也被写掉。
+        # 发之前先把 qq_official 的 scene 缓存补上，不然框架会静默丢掉这条消息。
+        self._ensure_push_scene(ctx.origin)
+        ok = await self.context.send_message(ctx.origin, chain)
+        if ok is False:
+            raise RuntimeError("消息未送达：找不到会话 %s 对应的平台" % ctx.origin)
+
+        # 还有一种更隐蔽的失败：平台在、但 qq_official 适配器认为「没有缓存
+        # msg_id / 不知道 scene」，于是打一条 WARN 后直接 return，既不抛异常
+        # 也让 send_message 返回 True。scene 已经在发送前补过（见
+        # _ensure_push_scene），这里留一层事后核对：补写没成功、或者适配器
+        # 结构变了，仍然按失败抛出去让调度下一分钟重试。
+        # 查不到适配器就放行，不能因为探测失败误判。
+        if not self._push_target_ready(ctx.origin):
+            raise RuntimeError(
+                "消息可能未送达：会话 %s 尚无可用的下行上下文"
+                "（qq_official 需要 scene 缓存为 group）" % ctx.origin
+            )
+
+    def _ensure_push_scene(self, origin: str) -> None:
+        """给 qq_official 群会话补写 scene 缓存，绕过「必须收到群消息才能推」。
+
+        框架的 `send_by_session` 对群聊要求 `_session_scene[session_id] == "group"`，
+        而这个缓存只在收到群消息时才由适配器填充；服务器重启后群里没人说话，
+        早八补推就会被静默跳过（日志 `No cached msg_id ... skip`），
+        `send_message` 仍返回 True。`remember_session_scene()` 是公开方法
+        （AstrBot 4.29.4 起就有），所以这里自己补一次。
+
+        只在 scene **缺失**时补。框架已经记成别的场景说明它不认为这是群，
+        硬改会把消息发错地方，那种情况交给 `_push_target_ready` 按失败处理。
+        任何异常都不影响发送本身——补不上就退回原来的行为。
+        """
+        try:
+            parts = origin.split(":")
+            if len(parts) < 3 or parts[1] != "GroupMessage":
+                return
+            session_id = ":".join(parts[2:])
+            if not session_id:
+                return
+            inst = self.context.get_platform_inst(parts[0])
+            if inst is None:
+                return  # 平台还没注册完，send_message 会返回 False
+            scenes = getattr(inst, "_session_scene", None)
+            if not isinstance(scenes, dict):
+                return  # 不是 qq_official 适配器，或者框架结构变了
+            current = scenes.get(session_id)
+            if current == "group":
+                return  # 已经有了，不用动
+            if current:
+                self.logger.warning(
+                    "[dancecube] 会话 %s 的 scene 已记为 %r，与消息类型对不上，不补写",
+                    origin,
+                    current,
+                )
+                return
+            remember = getattr(inst, "remember_session_scene", None)
+            if not callable(remember):
+                return
+            remember(session_id, "group")
+            self.logger.info("[dancecube] 已补写群会话 scene：%s", origin)
+        except Exception as e:  # noqa: BLE001
+            self.logger.debug("[dancecube] 补写会话 scene 失败（忽略）：%s", safe_error(e))
+
+    def _push_target_ready(self, origin: str) -> bool:
+        """探测 qq_official 适配器是否已具备主动推送条件。
+
+        发送前已经用 `_ensure_push_scene` 补过 scene，这里是事后核对：
+        补写失败或适配器结构变了，仍然当作失败抛出去让调度重试。
+
+        - 非 qq_official 的平台一律当成就绪（别的平台没有这个限制）
+        - 拿不到适配器或私有属性时也当成就绪（不因探测本身失败而阻塞推送）
+        - 群会话要求 scene 已缓存为 "group"；私聊/频道不受此限
+        """
+        try:
+            parts = origin.split(":")
+            if len(parts) < 2:
+                return True
+            platform_id, msg_type = parts[0], parts[1]
+            if msg_type != "GroupMessage":
+                return True
+
+            inst = self.context.get_platform_inst(platform_id)
+            if inst is None:
+                return True  # 平台还没注册完，交给上层按失败处理
+            name = ""
+            try:
+                name = str(inst.meta().name or "")
+            except Exception:  # noqa: BLE001
+                name = ""
+            if "qq_official" not in name and "qqofficial" not in name:
+                return True
+
+            scenes = getattr(inst, "_session_scene", None)
+            if not isinstance(scenes, dict):
+                return True  # 结构对不上，不做判断
+            session_id = ":".join(parts[2:]) if len(parts) > 2 else ""
+            return scenes.get(session_id) == "group"
+        except Exception:  # noqa: BLE001
+            return True
 
     async def _emit(self, event: AstrMessageEvent, gen):
         """把 Service 的 Reply 流转成 AstrBot 的消息组件。"""
