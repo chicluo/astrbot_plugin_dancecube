@@ -308,6 +308,13 @@ class Player:
             self._volumes = idx
         return self._volumes
 
+    def _volume(self, music_id, level_type):
+        """谱面物量；曲库缺失时返回 0。"""
+        try:
+            return self._volume_map().get((str(music_id), int(level_type)), 0)
+        except (TypeError, ValueError):
+            return 0
+
     def float_acc(self, music_id, level_type, score, acc):
         """浮点 ACC = 分数 ÷ 物量 ÷ 100，取值 0..1。
 
@@ -315,12 +322,12 @@ class Player:
         物量已知时能精确到约 0.001%。AP 时恒为 1，并列交给时间键处理。
         物量缺失（或为 0）时退回官方 ACC，保证排序仍可进行。
         """
-        try:
-            volume = self._volume_map().get((str(music_id), int(level_type)), 0)
-            if volume > 0:
+        volume = self._volume(music_id, level_type)
+        if volume > 0:
+            try:
                 return float(int(score or 0)) / (volume * 100.0)
-        except (TypeError, ValueError):
-            pass
+            except (TypeError, ValueError):
+                pass
         return float(acc or 0) / 100.0
 
     def _level_name(self, music_id, level, lev, old):
@@ -400,6 +407,9 @@ class Player:
             acc = pct / 100.0
             miss = int(r.get("PlayerMiss", 0))
             old = r.get("MusicLevOld")
+            score = int(r.get("PlayerScore", 0))
+            rating = compute_rating(lv, acc)
+            rating_exact = compute_rating_exact(lv, acc)
             out.append({
                 "musicId": mid,
                 "name": r.get("MusicName"),
@@ -409,11 +419,13 @@ class Player:
                 "diff": int(old) if old is not None else -1,
                 "level": lv,
                 "acc": acc,
-                "score": int(r.get("PlayerScore", 0)),
+                "float_acc": self.float_acc(mid, lev, score, acc),
+                "score": score,
                 "combo": int(r.get("ComboCount", 0)),
                 "miss": miss,
                 "time": r.get("RecordTime"),
-                "rating": compute_rating(lv, acc),
+                "rating": rating,
+                "rating_exact": rating_exact,
                 "grade": grade_of(acc, miss),
             })
         return out[:n] if n else out
@@ -447,6 +459,10 @@ class Player:
                         pct = int(r.get("PlayerPercent", 0))
                         acc = pct / 100.0
                         score = int(r.get("PlayerScore", 0))
+                        # 战力用官方两位小数 ACC：9313 行实测「去尾 = 官方整数战力」严格成立
+                        # （误差范围 [0,1]）；浮点 ACC 只用于同战力的排序次键。
+                        rating = compute_rating(lv, acc)
+                        rating_exact = compute_rating_exact(lv, acc)
                         far = self.float_acc(song.get("MusicID"), lev, score, acc)
                         old = r.get("MusicLevOld")
                         out.append({
@@ -465,9 +481,8 @@ class Player:
                             "combo": int(r.get("ComboCount", 0)),
                             "miss": int(r.get("PlayerMiss", 0)),
                             "time": r.get("RecordTime"),
-                            "rating": compute_rating(lv, acc),
-                            # 排序用：拿浮点 ACC 还原精确战力（比官方两位小数更细）
-                            "rating_exact": compute_rating_exact(lv, far * 100.0),
+                            "rating": rating,
+                            "rating_exact": rating_exact,
                             "grade": grade_of(acc, int(r.get("PlayerMiss", 0))),
                         })
         self._scores = out
