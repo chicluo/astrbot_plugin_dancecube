@@ -7,7 +7,7 @@
 **查分、曲库、成绩导出，一条指令搞定。**
 
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-1f6feb)](https://polyformproject.org/licenses/noncommercial/1.0.0)
-[![Version](https://img.shields.io/badge/version-1.0.3-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
+[![Version](https://img.shields.io/badge/version-1.0.4-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.9.2-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/QQ-aiocqhttp%20%7C%20qq__official-4f9cf9)]()
 [![AstrBot Market](https://img.shields.io/badge/AstrBot-%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA-6f42c1)](https://cloud.astrbot.app/plugin/chicluo/astrbot_plugin_dancecube)
@@ -102,12 +102,12 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 ## 开发花销
 
-只算插件功能本身（按对话轮次粗分，截至 2026-11-20 20:00）：
+只算插件功能本身（按对话轮次粗分，主开发会话截至 2026-11-21 01:00）：
 
-- 139 轮 / 1,285 次请求
-- Token 合计约 **5.78 亿**（缓存命中 574,304,896 ／ 未命中 2,403,129 ／ 输出 820,634）
-- 约 **¥18.58**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
-- 口径：按 `dsh-cost.js` 价目表估算，官方按缓存折扣实扣通常更低；每次发版前用 `node dsh-cost.js cost --session <id>` 重算
+- 152 轮 / 1,359 次请求
+- Token 合计约 **6.02 亿**（缓存命中 598,985,984 ／ 未命中 2,428,305 ／ 输出 855,497）
+- 约 **¥19.24**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 口径：按 `dsh-cost.js` 价目表估算，官方按缓存折扣实扣通常更低；每次发版前用 `split_turns.js` 跑主开发会话重算
 
 ## 许可证
 
