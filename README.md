@@ -4,10 +4,10 @@
 
 # 舞小鲸 · 舞立方查询
 
-**查分、曲库、成绩导出，一条指令搞定。**
+**查分、曲库、成绩导出，一条指令搞定，还能推算战力。**
 
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-1f6feb)](https://polyformproject.org/licenses/noncommercial/1.0.0)
-[![Version](https://img.shields.io/badge/version-1.0.5-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
+[![Version](https://img.shields.io/badge/version-1.1.0-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.9.2-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/QQ-aiocqhttp%20%7C%20qq__official-4f9cf9)]()
 [![AstrBot Market](https://img.shields.io/badge/AstrBot-%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA-6f42c1)](https://cloud.astrbot.app/plugin/chicluo/astrbot_plugin_dancecube)
@@ -26,12 +26,14 @@
 | `/mydc` | 个人信息图（积分 / 全连率 / 排名 / 金币 / 天梯） |
 | `/myrt` | B15 + R15 战力分析图 |
 | `/myrtb30` / `/myrtb50` / `/myrtap30` | B30 / B50 / AP30 战力分析图 |
+| `/myrtr12` | R12 滚动池推算图：列出池内 12 条成绩、轮动规则，并给出预测总战力与官方值的差（BETA） |
 | `/曲目 <曲名或ID>` | 曲库查询：音乐ID / 定数 / 物量 / 时长 / 比特率（简繁互搜） |
 | `/曲目 官谱全表` | 导出官谱全表 xlsx（每个谱面一行） |
 | `/曲目 自制谱全表` | 导出自制谱全表 xlsx（每个商品一行，含时长与码率） |
-| `/导出成绩` | 导出全部成绩为 xlsx |
+| `/导出成绩 [官谱\|自制谱]` | 导出成绩为 xlsx；带范围时只导对应来源 |
 | `/曲库补全` | 批量探测缺时长/码率的自制谱（仅主控）；拉取期间单曲查询会提示稍后再试 |
-| `/曲目推送 开` / `关` / `状态` | 谱面更新推送：每天 08:00 有新增/下架时通知（开关仅主控可用） |
+| `/曲目推送 开` / `关` / `状态` | 谱面更新推送：每天 08:30–09:00 有新增/下架时通知（开关仅主控可用） |
+| `/立即推送` | 立刻刷新曲库并推送变更，不等定时（仅主控） |
 | `/舞立方退出` | 清除登录凭证 |
 
 ## 快速开始
@@ -98,15 +100,15 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 - 插件自带一份曲库快照（`data/*.json`，约 3.7 MB），首次部署时自动复制到 `plugin_data`，不用等全量拉取；数据过期后会在 24 小时内自动刷新。
 - **曲库快照也可以不用**：删掉 `data/` 目录后，插件会按原流程从官方接口拉取（官谱约 1 秒、自制谱约 1 分钟），前提是已经有人 `/舞立方登录` 过——拉取要借用一个已登录用户的 token。
 - 难度标签与机型：`[初]` / `[中]` / `[高]` 经典三档，**二代机可玩**；`[S+]`（show+）和 `[秀]` 都**只能在秀机（舞立方秀）上玩**，二代机玩不了。
-- 谱面更新推送的检测在凌晨 03:00–05:00 随定时刷新进行，**08:00 才发**，不会半夜扰人；状态存在 `plugin_data/astrbot_plugin_dancecube/push_targets.json`。
+- 谱面更新推送：每天 **07:30–08:00** 随机时刻刷新检测、**08:30–09:00** 随机时刻推送，不会半夜扰人；主控可随时用 `/立即推送` 手动触发一次「刷新 + 推送」。状态存在 `plugin_data/astrbot_plugin_dancecube/push_targets.json`。
 
 ## 开发花销
 
-只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-11-29）：
+只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-04）：
 
-- 4,066 次请求
-- Token 合计约 **12.76 亿**（自费 9.49 亿 ／ 免费线路 3.26 亿）
-- 约 **¥35.04**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 4,913 次请求
+- Token 合计约 **16.75 亿**（自费 12.41 亿 ／ 免费线路 4.35 亿）
+- 约 **¥44.63**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
 - 口径：先用 `tool/call` 里出现的项目路径判断每一轮属于哪个项目，再按 `model/selection` 挑出自费线路计费；modelscope、trae 等免费线路的 token 不折算成钱
 
 ## 许可证

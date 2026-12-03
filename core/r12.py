@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""R12 滚动池：持久化、初始化、按规则轮动。
+
+规则（2026-12-03 连续滚 537 局验证，n=12、分母 15+12=27）：
+  新局 r > 池最低        → 顶掉池内战力最低
+  新局 r < 池最低：
+      acc ≥ 98（SSS）    → 池不动（评级保护）
+      acc < 98           → 顶掉 play_time 最早的那局（FIFO）
+  自制谱、acc<70 的局不进池
+
+总战力 = int( (B15_sum + R12_sum) / 27 )
+"""
+import json
+import os
+import time
+
+POOL_N = 12
+B15_N = 15
+SSS_ACC = 98.0
+MIN_ACC = 70.0
+
+
+def _now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def rating_exact(level, acc):
+    """单曲战力（浮点）。acc 用 0-100 的百分数。"""
+    if not level or level < 1 or level > 20:
+        return 0.0
+    k = max(0.0, 19.0 - level) / 19.0
+    b = [(level + 2) * 100, (level + 1) * 100, level * 100, (level - 1) * 100,
+         (level - 2 + k) * 100, (level - 3 + 2 * k) * 100,
+         (level - 4 + 3 * k) * 100, (level - 5 + 4 * k) * 100]
+    if acc >= 100:  base, off = b[0], 0
+    elif acc >= 98: base, off = b[1], (acc - 98) / 2 * 100
+    elif acc >= 95: base, off = b[2], (acc - 95) / 3 * 100
+    elif acc >= 90: base, off = b[3], (acc - 90) / 5 * 100
+    elif acc >= 85: base, off = b[4], (acc - 85) / 5 * (b[3] - b[4])
+    elif acc >= 80: base, off = b[5], (acc - 80) / 5 * (b[4] - b[5])
+    elif acc >= 75: base, off = b[6], (acc - 75) / 5 * (b[5] - b[6])
+    elif acc >= 70: base, off = b[7], (acc - 70) / 5 * (b[6] - b[7])
+    else: base, off = 0, 0
+    return base + off
+
+
+class R12Store:
+    """每个账号一份池，存在 plugin_data/<插件>/r12/<uid>.json。"""
+
+    def __init__(self, base_dir):
+        self.dir = os.path.join(base_dir, "r12")
+        os.makedirs(self.dir, exist_ok=True)
+
+    def path(self, uid):
+        return os.path.join(self.dir, "%s.json" % uid)
+
+    def load(self, uid):
+        try:
+            with open(self.path(uid), encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get("pool"), list):
+                return d
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def save(self, uid, data):
+        path = self.path(uid)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+
+    def history_path(self, uid):
+        return os.path.join(self.dir, "history_%s.jsonl" % uid)
+
+    def load_history(self, uid):
+        """读离线收集的历史逐局样本（如果有）。"""
+        out = []
+        try:
+            with open(self.history_path(uid), encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        x = json.loads(line)
+                    except ValueError:
+                        continue
+                    if x.get("t") and (x.get("rating") or 0) > 0:
+                        out.append(x)
+        except OSError:
+            return []
+        out.sort(key=lambda x: x["t"])
+        return out
+
+    def build_from_history(self, uid, b15, history):
+        """从空池开始，把历史逐局样本全部滚一遍，得到当前稳态池。"""
+        data = {
+            "uid": str(uid),
+            "created": _now(),
+            "updated": _now(),
+            "source": "history_roll",
+            "b15_sum": round(sum(x.get("rating_exact") or x.get("rating") or 0
+                                 for x in (b15 or [])), 4),
+            "pool": [],
+            "last_play": "",
+            "events": [],
+            "gap": False,
+        }
+        games = [{
+            "name": x.get("name"), "level": x.get("level"),
+            "acc": x.get("acc"), "score": x.get("score"),
+            "rating_exact": x.get("rating"), "time": x.get("t"),
+        } for x in history]
+        data, _ = self.roll(data, games)
+        if games:
+            data["last_play"] = games[-1]["time"] or ""
+        data["history_len"] = len(games)
+        return data
+
+    # ---------------------------------------------------------- 构建
+    def build_initial(self, uid, b15, all_scores):
+        """建初始池：B15 之外、历史上战力最高的 12 个谱面（每谱面取最高一次）。
+
+        不能用「最近 30 局 top12」——老号最近打的多是低定数曲，那会把池拉得
+        远低于官方稳态（实测 664422 差 81 分）。用全量成绩里 B15 之外的最高
+        12 首，最接近「长期滚动后的稳态」。
+        """
+        used = set()
+        for s in (b15 or []):
+            used.add((str(s.get("name") or ""), int(s.get("level") or 0)))
+        best = {}
+        for s in (all_scores or []):
+            if int(s.get("ownerType") or 0) != 1:
+                continue
+            if (s.get("acc") or 0) < MIN_ACC:
+                continue
+            key = (str(s.get("name") or ""), int(s.get("level") or 0))
+            if key in used:
+                continue
+            r = s.get("rating_exact") or s.get("rating") or 0
+            if r <= 0:
+                continue
+            if key not in best or r > best[key][0]:
+                best[key] = (r, s)
+        picks = sorted(best.values(), key=lambda z: -z[0])[:POOL_N]
+        pool = []
+        for r, x in picks:
+            pool.append({
+                "name": x.get("name"), "level": x.get("level"),
+                "acc": x.get("acc"), "score": x.get("score"),
+                "rating": round(r, 4),
+                "play_time": x.get("time"),
+            })
+        data = {
+            "uid": str(uid),
+            "created": _now(),
+            "updated": _now(),
+            "source": "init_best",
+            "b15_sum": round(sum(x.get("rating_exact") or x.get("rating") or 0
+                                 for x in (b15 or [])), 4),
+            "pool": pool,
+            "last_play": max((x.get("time") or "" for x in (all_scores or [])), default=""),
+            "events": [],
+            "gap": False,
+        }
+        return data
+
+    # ---------------------------------------------------------- 轮动
+    def roll(self, data, new_games):
+        """把 new_games（按 play_time 升序）逐条喂进池，返回 (data, events)。"""
+        pool = list(data.get("pool") or [])
+        events = []
+        for g in new_games:
+            acc = float(g.get("acc") or 0)
+            if acc < MIN_ACC:
+                continue
+            r = float(g.get("rating_exact") or g.get("rating") or 0)
+            if r <= 0:
+                continue
+            if not pool:                       # 池空：直接放进去
+                pool.append(self._item(g, r))
+                continue
+            if len(pool) < POOL_N:             # 没满：先填满再谈轮动
+                pool.append(self._item(g, r))
+                events.append(("fill", g, None))
+                continue
+            lo = min(pool, key=lambda p: p["rating"])
+            if r > lo["rating"]:
+                pool.remove(lo)
+                pool.append(self._item(g, r))
+                events.append(("replace_low", g, lo))
+            elif acc >= SSS_ACC:
+                events.append(("sss_keep", g, None))
+            else:
+                old = min(pool, key=lambda p: p.get("play_time") or "")
+                pool.remove(old)
+                pool.append(self._item(g, r))
+                events.append(("replace_old", g, old))
+        data["pool"] = pool
+        data["updated"] = _now()
+        data["events"] = [self._evt(e) for e in events][-20:]
+        return data, events
+
+    @staticmethod
+    def _item(g, r):
+        return {
+            "name": g.get("name"), "level": g.get("level"),
+            "acc": g.get("acc"), "score": g.get("score"),
+            "rating": round(r, 4), "play_time": g.get("time"),
+        }
+
+    @staticmethod
+    def _evt(e):
+        kind, g, old = e
+        return {
+            "kind": kind, "name": g.get("name"), "level": g.get("level"),
+            "acc": g.get("acc"), "rating": round(g.get("rating_exact") or g.get("rating") or 0, 4),
+            "time": g.get("time"),
+            "old_name": old.get("name") if old else None,
+            "old_rating": old.get("rating") if old else None,
+        }
+
+
+def predict_lv(b15_sum, pool_sum, n=None):
+    n = n or POOL_N
+    return (b15_sum + pool_sum) / (B15_N + n)

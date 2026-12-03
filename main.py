@@ -288,20 +288,34 @@ class DanceCube(star.Star):
         async for r in self._emit(event, self.service.ratio(self._ctx(event), "ap30")):
             yield r
 
+    @filter.command("myrtr12", alias={"战力分析r12", "r12推算"})
+    async def myrtr12(self, event: AstrMessageEvent):
+        async for r in self._emit(event, self.service.ratio(self._ctx(event), "r12")):
+            yield r
+
     @filter.command("曲目", alias={"查歌", "song", "音乐"})
     async def dc_song(self, event: AstrMessageEvent, name: str = ""):
         async for r in self._emit(event, self.service.song(self._ctx(event), name)):
             yield r
 
     @filter.command("导出成绩", alias={"dcxlsx", "成绩导出"})
-    async def dc_xlsx(self, event: AstrMessageEvent):
-        async for r in self._emit(event, self.service.export(self._ctx(event))):
+    async def dc_xlsx(self, event: AstrMessageEvent, arg: str = ""):
+        async for r in self._emit(
+            event, self.service.export(self._ctx(event), arg)
+        ):
             yield r
 
     @filter.command("曲目推送", alias={"谱面推送", "订阅谱面"})
     async def dc_push(self, event: AstrMessageEvent, arg: str = ""):
         async for r in self._emit(
             event, self.service.push_toggle(self._ctx(event), arg)
+        ):
+            yield r
+
+    @filter.command("立即推送", alias={"推送曲库", "曲库推送"})
+    async def dc_push_now(self, event: AstrMessageEvent, arg: str = ""):
+        async for r in self._emit(
+            event, self.service.push_now(self._ctx(event), arg)
         ):
             yield r
 

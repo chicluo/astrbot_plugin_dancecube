@@ -366,7 +366,12 @@ def draw_section(d, y, title, sub, songs, row_h, top, note=""):
 
 def draw_history(d, y, h, hist):
     rounded(d, (M, y, W - M, y + h), 20, (255, 255, 255, 16))
-    text(d, (M + 22, y + 16), "战力变化", font(F_BOLD, 25))
+    hist_title_font = font(F_BOLD, 25)
+    text(d, (M + 22, y + 16), "战力变化", font=hist_title_font)
+    hist_note = "折线图为每日峰值，仅供参考"
+    hist_tw = d.textlength("战力变化", font=hist_title_font)
+    text(d, (M + 22 + hist_tw + 18, y + 29), hist_note,
+         font(F_LIGHT, 16), fill=C_DIM, anchor="lm")
     if not isinstance(hist, list):
         hist = []  # 接口异常时可能是 dict，防御一层
     if not hist:
@@ -375,7 +380,12 @@ def draw_history(d, y, h, hist):
 
     by_day = {}
     for r in hist:
-        by_day[r["LogTime"][:10]] = int(r["LvRatio"])
+        day = r["LogTime"][:10]
+        v = int(r["LvRatio"])
+        # 取当天最高值而不是最后一条：战力是「当天打到过多少」，
+        # 用收盘值会把盘中峰值盖掉（比如 18:53 的 1508 被 20:13 的 1495 覆盖）。
+        if day not in by_day or v > by_day[day]:
+            by_day[day] = v
     days = sorted(by_day)
     vals = [by_day[x] for x in days]
 
@@ -408,7 +418,16 @@ def draw_history(d, y, h, hist):
     mi = vals.index(max(vals))
     x, yy = pts[mi]
     d.ellipse((x - 4, yy - 4, x + 4, yy + 4), fill=C_ACCENT2)
-    text(d, (x, yy - 14), "峰值 %d" % max(vals), font(F_BOLD, 16), fill=C_ACCENT2, anchor="mb")
+    # 峰值靠边时换锚点：靠右向左展开、靠左向右展开，避免顶出卡片外
+    peak_txt = "峰值 %d" % max(vals)
+    if x > W - M - 130:
+        text(d, (W - M - 34, yy - 14), peak_txt, font(F_BOLD, 16),
+             fill=C_ACCENT2, anchor="rb")
+    elif x < M + 130:
+        text(d, (M + 34, yy - 14), peak_txt, font(F_BOLD, 16),
+             fill=C_ACCENT2, anchor="lb")
+    else:
+        text(d, (x, yy - 14), peak_txt, font(F_BOLD, 16), fill=C_ACCENT2, anchor="mb")
 
     text(d, (cx0, cy0 + ch2 + 10), days[0][5:], font(F_LIGHT, 15), fill=C_DIM, anchor="la")
     text(d, (cx0 + cw2, cy0 + ch2 + 10), days[-1][5:], font(F_LIGHT, 15), fill=C_DIM, anchor="ra")

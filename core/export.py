@@ -59,14 +59,29 @@ def _sort_scores(scores):
     )
 
 
-def export_scores(player, out_dir=DEFAULT_EXPORT_DIR):
-    """生成 xlsx，返回 (路径, 行数, 玩家名, 角色ID)。文件名「<角色ID>全部成绩<时间>.xlsx」。"""
+EXPORT_KINDS = {
+    "all": "全部成绩",
+    "official": "官谱成绩",
+    "user": "自制谱成绩",
+}
+
+
+def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all"):
+    """生成 xlsx，返回 (路径, 行数, 玩家名, 角色ID)。
+
+    kind: all=全部 / official=只官谱 / user=只自制谱。文件名与 sheet 名按口径区分。
+    """
     if not out_dir or not str(out_dir).strip():
         raise RuntimeError("导出目录未指定")
     scores = player.scores() or []
+    if kind == "official":
+        scores = [s for s in scores if int(s.get("ownerType") or 0) == 1]
+    elif kind == "user":
+        scores = [s for s in scores if int(s.get("ownerType") or 0) != 1]
     if not scores:
         raise RuntimeError("没有可导出的成绩")
 
+    label = EXPORT_KINDS.get(kind, EXPORT_KINDS["all"])
     info = player.info() or {}
     player_name = info.get("UserName") or "舞立方玩家"
     role_id = str(info.get("UserID") or player.uid or "unknown")
@@ -75,7 +90,7 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR):
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "全部成绩"
+    ws.title = label
     ws.append(HEADERS)
 
     for idx, s in enumerate(rows, 1):
@@ -134,7 +149,9 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR):
 
     os.makedirs(out_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = os.path.join(out_dir, "%s全部成绩%s.xlsx" % (safe_filename(role_id), stamp))
+    path = os.path.join(
+        out_dir, "%s%s%s.xlsx" % (safe_filename(role_id), label, stamp)
+    )
 
     wb.save(path)
     return path, len(rows), player_name, role_id

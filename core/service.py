@@ -29,7 +29,8 @@ from . import login as dc_login
 from . import music as dc_music
 from . import net
 from .client import Player
-from .export import export_scores
+from .export import EXPORT_KINDS, export_scores
+from .image_r12 import build_r12
 from .profile_image import build_info
 from .push import PushStore
 from .safe import safe_error
@@ -218,6 +219,7 @@ class DanceCubeService:
         self._token_warned: set[str] = set()
         self._sched_task = None
         self._push = PushStore(str(self.data_dir / "push_targets.json"), logger=self.logger)
+        self._r12 = None
         self._ensure_music_cache(bundled_data_dir)
         self._check_config()
 
@@ -528,6 +530,11 @@ class DanceCubeService:
                     uid, name, role_id, ctx.platform or "unknown",
                 )
                 img_path = await self._render(player, "info", uid)
+                # 新绑定的号先把 R12 初始池建好，后面 /myrtr12 直接有数据
+                try:
+                    await asyncio.to_thread(self._r12_update, player)
+                except Exception as e:  # noqa: BLE001
+                    self.logger.warning("[dancecube] R12 初始池建立失败：%s", safe_error(e))
                 replies = [
                     Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n这是你的个人信息：" % (name, role_id)),
                     Image(str(img_path)),
@@ -570,10 +577,153 @@ class DanceCubeService:
             yield Text(err)
             return
         try:
+            if mode == "r12":
+                pool = await asyncio.to_thread(self._r12_update, player)
+                img = await asyncio.to_thread(build_r12, player, pool)
+                out = self._tmp_path("r12", ctx.user_id)
+                await asyncio.to_thread(img.save, str(out), "PNG")
+                await asyncio.to_thread(self._clean_tmp)
+                self._snapshot_ratio(player, "r12")   # 推算战力公式用的样本
+                yield Image(str(out))
+                return
             path = await self._render(player, mode, ctx.user_id)
+            self._snapshot_ratio(player, mode)        # 同上，只采样本不改输出
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
             yield Text("生成战力分析图失败：%s" % safe_error(e))
+
+    def _r12_store(self):
+        if self._r12 is None:
+            from .r12 import R12Store
+            self._r12 = R12Store(str(self.data_dir))
+        return self._r12
+
+    def _r12_update(self, player):
+        """把上次出图之后新打的局滚进 R12 池，返回最新池数据。
+
+        新玩家第一次调用时用「最近 30 局官谱（ACC≥70）的战力 top12」建初始池。
+        """
+        store = self._r12_store()
+        uid = str(player.uid)
+        b15 = player.best(15)
+        recent = player.recent_songs() or []
+        b15_sum = round(sum(s.get("rating_exact") or s.get("rating") or 0 for s in b15), 4)
+        data = store.load(uid)
+        if data is None:
+            # 优先用离线收集的历史逐局样本从空池滚一遍，那是最接近官方稳态的池；
+            # 没有历史样本时退化成「B15 外历史 top12 + 最近 30 局滚动」。
+            history = store.load_history(uid)
+            if history:
+                data = store.build_from_history(uid, b15, history)
+                data["b15_sum"] = b15_sum
+                store.save(uid, data)
+                self.logger.info(
+                    "[dancecube] R12 池按历史样本重建：uid=%s %d 局 -> 池 %d 条",
+                    uid, data.get("history_len") or 0, len(data.get("pool") or []))
+                return data
+            all_scores = player.scores() or []
+            data = store.build_initial(uid, b15, all_scores)
+            data["b15_sum"] = b15_sum
+            # 初始池只覆盖「历史高分」，最近这 30 局可能还没进去，先滚一遍，
+            # 否则第一次出图看到的池全是老成绩（预测也会偏低）。
+            recent_sorted = sorted(
+                (x for x in recent if (x.get("time") or "")),
+                key=lambda x: x.get("time") or "")
+            if recent_sorted:
+                data, _ = store.roll(data, recent_sorted)
+                data["last_play"] = max(x.get("time") or "" for x in recent_sorted)
+                data["b15_sum"] = b15_sum
+            store.save(uid, data)
+            self.logger.info("[dancecube] R12 初始池已建立：uid=%s 池 %d 条",
+                             uid, len(data.get("pool") or []))
+            return data
+
+        last = data.get("last_play") or ""
+        new = [x for x in recent if (x.get("time") or "") > last]
+        new.sort(key=lambda x: x.get("time") or "")
+        # 最近 30 局覆盖不到上次进度，说明中间有漏，标记出来
+        earliest = min((x.get("time") or "" for x in recent), default="")
+        data["gap"] = bool(last and earliest and earliest > last)
+        if new:
+            data, events = store.roll(data, new)
+            data["last_play"] = max((x.get("time") or "" for x in recent), default=last)
+            data["b15_sum"] = b15_sum
+            store.save(uid, data)
+            self.logger.info("[dancecube] R12 池滚动：uid=%s 新增 %d 局，池 %d 条",
+                             uid, len(new), len(data.get("pool") or []))
+        return data
+
+    def _snapshot_ratio(self, player, mode):
+        """【推算战力公式用，不影响任何用户可见的功能】
+
+        每次出图 / 导表时，把当时的 B15/B30 与最近 30 局追加到
+        `plugin_data/<插件>/ratio_snapshots.jsonl`，作为反推官方总战力
+        LvRatio 合成公式的训练样本。写失败只记一条 warning，绝不打断出图。
+
+        2026-12-02 起样本扩到 B30 + R30：
+        - `b30` 战力前 30 首（官谱），`b15` 保留为 b30 的前 15，兼容旧分析脚本
+        - `recent` 最近 30 局，带 `musicId` / `ownerType`，可直接筛掉自制谱
+        - 每条都带 `time`（该谱面/该局的游玩时间），快照本身带 `day`
+        """
+        try:
+            info = player.info() or {}
+            b30 = player.best(30)
+            b15 = b30[:15]
+            recent = player.recent_songs() or []
+            recent_rows = []
+            for x in recent:
+                recent_rows.append({
+                    "time": x.get("time"),
+                    "name": x.get("name"),
+                    "musicId": x.get("musicId"),
+                    "ownerType": x.get("ownerType"),
+                    "level": x.get("level"),
+                    "acc": x.get("acc"),
+                    "float_acc": x.get("float_acc"),
+                    "rating": x.get("rating"),
+                    "rating_exact": round(x.get("rating_exact") or 0.0, 4),
+                })
+            ratings = [r["rating"] for r in recent_rows if (r["rating"] or 0) > 0]
+            top30 = sorted(ratings, reverse=True)[:30]
+            today = datetime.now().strftime("%Y-%m-%d")
+            snapshot = {
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "day": today,
+                "mode": mode,
+                "uid": str(info.get("UserID") or player.uid),
+                "lv_ratio": int(info.get("LvRatio") or 0),
+                "b15_avg": round(sum(s["rating_exact"] for s in b15) / len(b15), 4) if b15 else 0,
+                "b30_avg": round(sum(s["rating_exact"] for s in b30) / len(b30), 4) if b30 else 0,
+                "r30_top_avg": round(sum(top30) / len(top30), 4) if top30 else 0,
+                "b30": [
+                    {
+                        "name": s.get("name"),
+                        "musicId": s.get("musicId"),
+                        "level": s.get("level"),
+                        "acc": s.get("acc"),
+                        "float_acc": s.get("float_acc"),
+                        "rating": s.get("rating"),
+                        "rating_exact": round(s.get("rating_exact") or 0.0, 4),
+                        "time": s.get("time"),
+                    }
+                    for s in b30
+                ],
+                "b15": [
+                    {
+                        "name": s.get("name"),
+                        "level": s.get("level"),
+                        "acc": s.get("acc"),
+                        "rating": s.get("rating"),
+                        "time": s.get("time"),
+                    }
+                    for s in b15
+                ],
+                "recent": recent_rows,
+            }
+            with open(self.data_dir / "ratio_snapshots.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(snapshot, ensure_ascii=False) + "\n")
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning("战力快照写入失败：%s", safe_error(e))
 
     async def song(self, ctx: RequestContext, arg: str = ""):
         """查曲目或出全表；优先用完整消息文本剥命令，arg 只做兜底。"""
@@ -709,23 +859,45 @@ class DanceCubeService:
         yield File(str(path), shown)
 
     # ------------------------------------------------------------ 导出成绩
-    async def export(self, ctx: RequestContext):
+    @staticmethod
+    def _export_kind(ctx, arg):
+        """从消息里解析导出范围：官谱 / 自制谱 / 全部。"""
+        text = (ctx.text or "").strip()
+        for prefix in ("/", "／"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        for cmd in ("导出成绩", "dcxlsx", "成绩导出"):
+            if text.startswith(cmd):
+                text = text[len(cmd):].strip()
+                break
+        text = text or (arg or "").strip()
+        if "官谱" in text:
+            return "official"
+        if "自制" in text:
+            return "user"
+        return "all"
+
+    async def export(self, ctx: RequestContext, arg: str = ""):
         if not self.allowed(ctx):
             return
+        kind = self._export_kind(ctx, arg)
+        label = EXPORT_KINDS.get(kind, EXPORT_KINDS["all"])
         player, err = await self._player(ctx)
         if not player:
             yield Text(err)
             return
-        yield Text("正在拉取全部成绩并生成 xlsx，请稍候…")
+        yield Text("正在拉取%s并生成 xlsx，请稍候…" % label)
         out_dir = self._export_dir()
         try:
             path, n, name, role_id = await asyncio.to_thread(
-                export_scores, player, out_dir
+                export_scores, player, out_dir, kind
             )
         except Exception as e:  # noqa: BLE001
             yield Text("导出失败：%s" % safe_error(e))
             return
-        self.logger.info("成绩导出：%s（角色 %s）%d 条 -> %s", name, role_id, n, path)
+        self.logger.info("成绩导出：%s（角色 %s，%s）%d 条 -> %s", name, role_id, label, n, path)
+        self._snapshot_ratio(player, "export")    # 推算战力公式用的样本
         yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
         yield File(str(path), Path(path).name, )
 
@@ -825,7 +997,7 @@ class DanceCubeService:
                 return
             self._push.set_enabled(ctx.origin, True)
             yield Text(
-                "%s已开启谱面更新推送：每天 08:00 有更新时发送到这里。" % where
+                "%s已开启谱面更新推送：每天 08:30–09:00 有更新时发送到这里。" % where
             )
             return
         if low in ("关", "off", "关闭", "退订"):
@@ -838,7 +1010,7 @@ class DanceCubeService:
                 yield Text("这里本来就没开推送。")
             return
         if self._push.is_enabled(ctx.origin):
-            yield Text("%s已开启谱面更新推送（每天 08:00，有更新才发）。" % where)
+            yield Text("%s已开启谱面更新推送（每天 08:30–09:00，有更新才发）。" % where)
         else:
             hint = (
                 "主控可用「/曲目推送 开」开启。"
@@ -846,6 +1018,35 @@ class DanceCubeService:
                 else "发「/曲目推送 开」就能开。"
             )
             yield Text("%s未开启谱面更新推送。%s" % (where, hint))
+
+    async def push_now(self, ctx: RequestContext, arg: str = ""):
+        """手动触发一次「刷新曲库 → 推送变更」，只有主控能用。
+
+        当前会话的推送内容走 yield（被动回复），不走 notifier：`_emit` 是
+        「攒一条文本、等下一条到来才发」，而 notifier 是独立通道、立刻发出，
+        会让推送内容抢在「正在刷新…」前面到达。
+        """
+        if not self.allowed(ctx):
+            return
+        if not self._is_owner(ctx):
+            yield Text("只有主控可以手动推送曲库更新。")
+            return
+        yield Text("正在刷新曲库并检查变更…")
+        try:
+            await self._refresh_libraries()
+        except Exception as e:  # noqa: BLE001
+            yield Text("刷新失败：%s" % safe_error(e))
+            return
+        if not self._push.peek_pending():
+            yield Text("曲库没有变化，不推送。")
+            return
+        ok, text = await self._push_pending(exclude_umo=ctx.origin, want_text=True)
+        if text:
+            yield Text(text)
+        if ok:
+            yield Text("曲库更新已推送。")
+        else:
+            yield Text("推送失败，变更已保留，定时任务稍后会自动重试。")
 
     # ------------------------------------------------------------ 生命周期
     def _ensure_music_cache(self, bundled_dir):
@@ -885,28 +1086,29 @@ class DanceCubeService:
             self.logger.warning("[dancecube] 没有运行中的事件循环，跳过定时刷新")
             return
         self._sched_task = loop.create_task(self._scheduler_loop())
-        self.logger.info("[dancecube] 曲库定时刷新已启动（每天 03:00-05:00 随机时刻）")
+        self.logger.info("[dancecube] 曲库定时刷新已启动（07:30-08:00 刷新，08:30-09:00 推送）")
 
     async def _scheduler_loop(self):
         """每分钟醒一次，按「今天做过没有」决定要不要刷新/推送。
 
-        不能用「睡到 03:xx → 刷新 → 再睡到 08:00」这种一次性的长 sleep：
+        不能用「睡到 07:xx → 刷新 → 再睡到 08:xx」这种一次性的长 sleep：
         中间只要重启一次，长 sleep 就被 CancelledError 掐断，当天的推送会整段丢掉
         （2026-11-27 就是重启了三次，08:00 没推）。进度落在 push_targets.json 里，
         重启后能接着做。
         """
-        # 随机时刻落在 03:00-05:00，每天固定一次；重启后当天已经刷过就不再刷
+        # 刷新落在 07:30-08:00，推送落在 08:30-09:00，各自每天固定一次
         refresh_at = None
+        push_at = None
         while True:
             try:
                 now = datetime.now()
                 today = now.strftime("%Y-%m-%d")
                 prog = self._push.get_progress()
 
-                # 1) 今天该刷新了吗
+                # 1) 今天该刷新了吗（07:30-08:00 随机）
                 if refresh_at is None or refresh_at.date() != now.date():
-                    base = now.replace(hour=3, minute=0, second=0, microsecond=0)
-                    refresh_at = base + timedelta(minutes=random.randint(0, 120))
+                    base = now.replace(hour=7, minute=30, second=0, microsecond=0)
+                    refresh_at = base + timedelta(minutes=random.randint(0, 30))
                     if refresh_at <= now and prog["refreshed"] != today:
                         # 已经过了随机时刻，但今天还没刷 → 立刻补
                         refresh_at = now
@@ -914,8 +1116,13 @@ class DanceCubeService:
                     await self._refresh_libraries()
                     self._push.set_progress("refreshed", today)
 
-                # 2) 今天该推送了吗
-                if prog["pushed"] != today and now.hour >= 8:
+                # 2) 今天该推送了吗（08:30-09:00 随机）
+                if push_at is None or push_at.date() != now.date():
+                    base = now.replace(hour=8, minute=30, second=0, microsecond=0)
+                    push_at = base + timedelta(minutes=random.randint(0, 30))
+                    if push_at <= now and prog["pushed"] != today:
+                        push_at = now
+                if prog["pushed"] != today and now >= push_at:
                     # 只有真的推出去了才记进度；全部失败时 _push_pending 会保留
                     # pending，这里不写 pushed，下一分钟自动重试
                     if await self._push_pending():
@@ -994,7 +1201,7 @@ class DanceCubeService:
         changes["date"] = datetime.now().strftime("%Y-%m-%d")
         self._push.save_pending(changes)
         self.logger.info(
-            "[dancecube] 曲库变更：官谱 +%d/-%d，自制谱 +%d/-%d（等 08:00 推送）",
+            "[dancecube] 曲库变更：官谱 +%d/-%d，自制谱 +%d/-%d（等 08:30-09:00 推送）",
             len(changes["official_new"]),
             len(changes["official_gone"]),
             len(changes["user_new"]),
@@ -1017,11 +1224,13 @@ class DanceCubeService:
         lines.append("完整列表：/曲目 官谱全表")
         return "\n".join(lines)
 
-    async def _push_pending(self):
+    async def _push_pending(self, exclude_umo: str = "", want_text: bool = False):
         """把早八该发的变更推给所有已开启的会话，推完即清。
 
         返回 True 表示可以记「今天推过了」；返回 False 表示还该重试
         （没配置 notifier、没有订阅目标、或者全部会话都失败）。
+        `want_text=True` 时返回 `(ok, text)`，text 是格式化好的变更内容，
+        供调用方走被动回复，避免和 notifier 抢顺序。
 
         已知限制（qq_official 平台，2026-11-27 实测）：
         框架的 `send_by_session` 对群聊要求「会话 scene 已缓存 + 有 msg_id」，
@@ -1030,28 +1239,36 @@ class DanceCubeService:
         会在推送前把它补上，所以重启后群里没人说话也能推；补不上时
         调度循环仍会每分钟重试一次。
         """
+        def _ret(ok, text=""):
+            return (ok, text) if want_text else ok
+
         if not self.notifier:
             self.logger.warning("[dancecube] 没有配置 notifier，曲库更新无法推送")
-            return False
+            return _ret(False)
         # 先看有没有内容，别白跑一趟 take_pending（它会把 pending 清掉）
         pending = self._push.peek_pending()
         if not pending:
-            return True  # 没内容也算「今天这件事做完了」
+            return _ret(True)  # 没内容也算「今天这件事做完了」
         targets = self._push.enabled_targets()
         if not targets:
             # 没人订阅：不清 pending，等有人开了再推
             self.logger.info("[dancecube] 有曲库变更但没有已开启的会话，暂不推送")
-            return True
+            return _ret(True)
 
         pending = self._push.take_pending()
         if not pending:
-            return True
+            return _ret(True)
         text = self._format_changes(pending)
         sent = 0
         failed = 0
+        skipped = 0
+        me = (exclude_umo or "").strip()
         for t in targets:
             umo = str(t.get("umo") or "").strip()
             if not umo:
+                continue
+            if me and umo == me:
+                skipped += 1   # 当前会话由调用方自己回，不算失败
                 continue
             try:
                 await self.notifier(RequestContext(user_id="", origin=umo), [Text(text)])
@@ -1061,20 +1278,20 @@ class DanceCubeService:
                 self.logger.warning("[dancecube] 推送失败（%s）：%s", umo, safe_error(e))
         # 用「真的发出去了几个」判断，不能用 len(targets)：那是目标数，不是成功数，
         # 部分失败也会报「推送到 N 个会话」；umo 为空的目标更是既不发也不算失败。
-        if not sent:
+        if not sent and not skipped:
             # 一个都没出去：保留变更，下次再试，避免一口气全丢
             self._push.save_pending(pending)
             self.logger.warning(
                 "[dancecube] 全部推送失败（%d 个目标），变更保留到下次重试", failed
             )
-            return False
+            return _ret(False)
         if failed:
             self.logger.info(
                 "[dancecube] 曲库更新已推送到 %d 个会话（%d 个失败）", sent, failed
             )
         else:
             self.logger.info("[dancecube] 曲库更新已推送到 %d 个会话", sent)
-        return True
+        return _ret(True, text)
 
     def terminate(self):
         if self._sched_task is not None:

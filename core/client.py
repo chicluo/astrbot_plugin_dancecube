@@ -566,8 +566,14 @@ class Player:
         )[:n]
 
     def ap(self, n=30):
+        """AP30：定数倒序 → 游玩时间倒序（同定数下最近 AP 的排第一）。
+
+        与官方单曲排行口径一致。时间是 datetime 没法取负：先按时间倒序排
+        一次，再用稳定排序按定数排，同组内自然保持「最新的在前」。
+        """
         aps = [s for s in self.official() if s["grade"] == "AP"]
-        return sorted(aps, key=lambda x: -x["rating"])[:n]
+        ordered = sorted(aps, key=lambda s: _time_key(s.get("time")), reverse=True)
+        return sorted(ordered, key=lambda s: -int(s.get("level") or 0))[:n]
 
 
 # ---------------------------------------------------------------- 渲染
