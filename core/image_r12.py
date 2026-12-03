@@ -26,7 +26,7 @@ def _card(d, y, h):
     _im.rounded(d, (M, y, W - M, y + h), 20, (255, 255, 255, 16))
 
 
-def draw_formula_card(d, y, b15_sum, pool_sum, pred, official):
+def draw_formula_card(d, y, b15_sum, pool_sum, pred, official, gap=False):
     h = 286
     _card(d, y, h)
     title = "战力推算 · R12 滚动池"
@@ -62,9 +62,15 @@ def draw_formula_card(d, y, b15_sum, pool_sum, pred, official):
         _im.text(d, (M + 392, yy), "→", font=_im.font(F_REG, 17), fill=C_DIM)
         _im.text(d, (M + 416, yy), act, font=_im.font(F_REG, 17), fill=col)
 
-    _im.text(d, (M + 24, y + h - 32),
-             "※ 每出一次战力分析图都会把新打的局滚进池子；持续使用结果会越来越准。",
-             font=_im.font(F_LIGHT, 16), fill=C_ACCENT2)
+    if gap:
+        note = ("注意：距上次出图已超过 30 局，中间可能有局没滚进池子，"
+                "预测会偏低 —— 多出几次图即可校准。")
+        note_col = (255, 165, 110)
+    else:
+        note = "※ 每出一次战力分析图都会把新打的局滚进池子；持续使用结果会越来越准。"
+        note_col = C_ACCENT2
+    _im.text(d, (M + 24, y + h - 32), note,
+             font=_im.font(F_LIGHT, 16), fill=note_col)
     return y + h
 
 
@@ -183,7 +189,8 @@ def build_r12(player, pool_data):
 
     _im.draw_header(img, d, info)
     yy = y
-    yy = draw_formula_card(d, yy, b15_sum, pool_sum, pred, official)
+    yy = draw_formula_card(d, yy, b15_sum, pool_sum, pred, official,
+                           gap=bool(pool_data.get("gap")))
     yy = draw_pool_table(d, yy + 16, pool, official)
     yy = draw_summary(d, yy + 16, pool, b15_sum, pred, official)
     _im.draw_footer(d, H, "R12 推算")
