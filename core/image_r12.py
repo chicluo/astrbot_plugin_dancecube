@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PIL import Image, ImageDraw  # noqa: E402
 
 from . import image as _im  # noqa: E402
-from .r12 import POOL_N, B15_N, predict_lv  # noqa: E402
+from .r12 import POOL_N, B15_N, b15_for_rating, b15_sum_of, predict_lv  # noqa: E402
 
 W = _im.W
 M = _im.M
@@ -171,8 +171,8 @@ def build_r12(player, pool_data):
     """生成 R12 推算图。"""
     info = player.info() or {}
     pool = pool_data.get("pool") or []
-    b15 = player.best(15)
-    b15_sum = sum(s.get("rating_exact") or s.get("rating") or 0 for s in b15)
+    b15 = b15_for_rating(player, 15)   # 剔除定数 20 后重新取前 15，只用于算总和
+    b15_sum = b15_sum_of(b15)
     pool_sum = sum(p.get("rating", 0) for p in pool)
     pred = predict_lv(b15_sum, pool_sum)
     official = int(info.get("LvRatio") or 0)

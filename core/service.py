@@ -33,6 +33,7 @@ from .export import EXPORT_KINDS, export_scores
 from .image_r12 import build_r12
 from .profile_image import build_info
 from .push import PushStore
+from .r12 import R12Store, b15_for_rating, b15_sum_of
 from .safe import safe_error
 
 PLUGIN_NAME = "astrbot_plugin_dancecube"
@@ -605,9 +606,11 @@ class DanceCubeService:
         """
         store = self._r12_store()
         uid = str(player.uid)
-        b15 = player.best(15)
+        # 算总战力用「剔除定数 20 后重新取前 15」；player.best(15) 那份含定数 20，
+        # 只用于图上显示，不进 b15_sum。
+        b15 = b15_for_rating(player, 15)
         recent = player.recent_songs() or []
-        b15_sum = round(sum(s.get("rating_exact") or s.get("rating") or 0 for s in b15), 4)
+        b15_sum = round(b15_sum_of(b15), 4)
         data = store.load(uid)
         if data is None:
             # 优先用离线收集的历史逐局样本从空池滚一遍，那是最接近官方稳态的池；
@@ -637,6 +640,17 @@ class DanceCubeService:
             self.logger.info("[dancecube] R12 初始池已建立：uid=%s 池 %d 条",
                              uid, len(data.get("pool") or []))
             return data
+
+        # 老版本建的池里可能还留着定数 20/0 的曲目——那时还没这条口径。
+        # 加载时清一次，别等它们慢慢被 FIFO 顶出去。
+        pool_now = data.get("pool") or []
+        kept = [p for p in pool_now if int(p.get("level") or 0) not in (0, 20)]
+        if len(kept) != len(pool_now):
+            data["pool"] = kept
+            store.save(uid, data)
+            self.logger.info(
+                "[dancecube] R12 池清理旧定数 20/0：uid=%s 移除 %d 条",
+                uid, len(pool_now) - len(kept))
 
         last = data.get("last_play") or ""
         new = [x for x in recent if (x.get("time") or "") > last]

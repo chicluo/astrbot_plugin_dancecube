@@ -6,9 +6,10 @@
   新局 r < 池最低：
       acc ≥ 98（SSS）    → 池不动（评级保护）
       acc < 98           → 顶掉 play_time 最早的那局（FIFO）
-  自制谱、acc<70 的局不进池
+  自制谱、acc<70、定数 0 或 20 的局不进池
 
 总战力 = int( (B15_sum + R12_sum) / 27 )
+其中 B15_sum 也剔除定数 20（定数 20 只是照常显示在 B15/30/50 列表里，不计战力）。
 """
 import json
 import os
@@ -18,6 +19,21 @@ POOL_N = 12
 B15_N = 15
 SSS_ACC = 98.0
 MIN_ACC = 70.0
+# 定数 20 不计战力（官方口径）：图上 B15/30/50 照常显示，但算总战力时剔除。
+# 定数 0 是同一条线——compute_rating_exact 本来就返回 0，这里显式挡掉更清楚。
+EXCLUDED_LEVELS = (0, 20)
+
+
+def valid_item(s):
+    """一条成绩能不能进战力计算：官谱、ACC≥70、定数不是 0/20。"""
+    if int(s.get("ownerType") or 0) != 1:
+        return False
+    if (s.get("acc") or 0) < MIN_ACC:
+        return False
+    lv = int(s.get("level") or 0)
+    if lv < 1 or lv in EXCLUDED_LEVELS:
+        return False
+    return True
 
 
 def _now():
@@ -101,8 +117,7 @@ class R12Store:
             "created": _now(),
             "updated": _now(),
             "source": "history_roll",
-            "b15_sum": round(sum(x.get("rating_exact") or x.get("rating") or 0
-                                 for x in (b15 or [])), 4),
+            "b15_sum": round(b15_sum_of(b15), 4),
             "pool": [],
             "last_play": "",
             "events": [],
@@ -132,9 +147,7 @@ class R12Store:
             used.add((str(s.get("name") or ""), int(s.get("level") or 0)))
         best = {}
         for s in (all_scores or []):
-            if int(s.get("ownerType") or 0) != 1:
-                continue
-            if (s.get("acc") or 0) < MIN_ACC:
+            if not valid_item(s):
                 continue
             key = (str(s.get("name") or ""), int(s.get("level") or 0))
             if key in used:
@@ -158,8 +171,7 @@ class R12Store:
             "created": _now(),
             "updated": _now(),
             "source": "init_best",
-            "b15_sum": round(sum(x.get("rating_exact") or x.get("rating") or 0
-                                 for x in (b15 or [])), 4),
+            "b15_sum": round(b15_sum_of(b15), 4),
             "pool": pool,
             "last_play": max((x.get("time") or "" for x in (all_scores or [])), default=""),
             "events": [],
@@ -173,9 +185,9 @@ class R12Store:
         pool = list(data.get("pool") or [])
         events = []
         for g in new_games:
-            acc = float(g.get("acc") or 0)
-            if acc < MIN_ACC:
+            if not valid_item(g):
                 continue
+            acc = float(g.get("acc") or 0)
             r = float(g.get("rating_exact") or g.get("rating") or 0)
             if r <= 0:
                 continue
@@ -221,6 +233,31 @@ class R12Store:
             "old_name": old.get("name") if old else None,
             "old_rating": old.get("rating") if old else None,
         }
+
+
+def b15_for_rating(player, n=15):
+    """取「算总战力用」的 B15：先剔除定数 0/20，再取前 n。
+
+    不能先取 best(15) 再在求和时剔除——那样只删不补，761812 这种 B15 里
+    有 3 首定数 20 的号会少算 3 首（实测预测从 2099 掉到 1867）。
+    图上显示的 B15 仍然用 player.best(15)，含定数 20。
+    """
+    raw = player.best(max(n * 3, n + 10))
+    picked = [x for x in raw if int(x.get("level") or 0) not in EXCLUDED_LEVELS]
+    return picked[:n]
+
+
+def b15_sum_of(b15):
+    """B15 合计（算总战力用）。
+
+    B15 列表本身可能含定数 20（图上照常显示），求和时剔除——定数 20 不计战力。
+    定数 20 的战力被 compute_rating_exact 算成 2200 级，混进来会把预测抬高 150+。
+    """
+    return sum(
+        (x.get("rating_exact") or x.get("rating") or 0)
+        for x in (b15 or [])
+        if int(x.get("level") or 0) not in EXCLUDED_LEVELS
+    )
 
 
 def predict_lv(b15_sum, pool_sum, n=None):
