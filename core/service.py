@@ -584,11 +584,12 @@ class DanceCubeService:
                 out = self._tmp_path("r12", ctx.user_id)
                 await asyncio.to_thread(img.save, str(out), "PNG")
                 await asyncio.to_thread(self._clean_tmp)
-                self._snapshot_ratio(player, "r12")   # 推算战力公式用的样本
+                # 采样要发同步 HTTPS，丢线程池，别堵事件循环
+                await asyncio.to_thread(self._snapshot_ratio, player, "r12")
                 yield Image(str(out))
                 return
             path = await self._render(player, mode, ctx.user_id)
-            self._snapshot_ratio(player, mode)        # 同上，只采样本不改输出
+            await asyncio.to_thread(self._snapshot_ratio, player, mode)
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
             yield Text("生成战力分析图失败：%s" % safe_error(e))
@@ -911,7 +912,8 @@ class DanceCubeService:
             yield Text("导出失败：%s" % safe_error(e))
             return
         self.logger.info("成绩导出：%s（角色 %s，%s）%d 条 -> %s", name, role_id, label, n, path)
-        self._snapshot_ratio(player, "export")    # 推算战力公式用的样本
+        # 采样要发同步 HTTPS，丢线程池，别堵事件循环
+        await asyncio.to_thread(self._snapshot_ratio, player, "export")
         yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
         yield File(str(path), Path(path).name, )
 
