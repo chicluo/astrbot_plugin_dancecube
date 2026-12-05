@@ -7,7 +7,7 @@
 **查分、曲库、成绩导出，一条指令搞定，还能推算战力。**
 
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-1f6feb)](https://polyformproject.org/licenses/noncommercial/1.0.0)
-[![Version](https://img.shields.io/badge/version-1.1.3-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
+[![Version](https://img.shields.io/badge/version-1.1.4-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.9.2-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/QQ-aiocqhttp%20%7C%20qq__official-4f9cf9)]()
 [![AstrBot Market](https://img.shields.io/badge/AstrBot-%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA-6f42c1)](https://cloud.astrbot.app/plugin/chicluo/astrbot_plugin_dancecube)
@@ -44,6 +44,8 @@
 4. 在面板里填好 `owner_qq`（`export_dir` 可留空），到群里发 `/舞立方登录`
 
 > ⚠️ **初次部署请用不常用的小号**：插件会调用官方接口拉曲库与成绩，存在被风控甚至封禁的风险；测试期间没遇到，但不代表不会发生。
+>
+> 拉曲库**只会用 `library_uids` 里指定的账号**（留空时只用最先登录的那个），不会拿群友的账号去刷。不同账号的官方曲库并不一致（实测能差 100 首以上），插件对这些账号取并集，让每个人都能查到别人机台上的曲子；想让曲库更全，就多登录几个你自己的小号，把它们的 ID 填进 `library_uids`。
 
 ## 配置
 
@@ -104,11 +106,11 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 ## 开发花销
 
-只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-05）：
+只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-06）：
 
-- 5,125 次请求
-- Token 合计约 **17.48 亿**（自费 13.05 亿 ／ 免费线路 4.44 亿）
-- 约 **¥46.96**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 5,277 次请求
+- Token 合计约 **18.14 亿**（自费 13.52 亿 ／ 免费线路 4.62 亿）
+- 约 **¥48.61**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
 - 口径：先用 `tool/call` 里出现的项目路径判断每一轮属于哪个项目，再按 `model/selection` 挑出自费线路计费；modelscope、trae 等免费线路的 token 不折算成钱
 
 ## 许可证

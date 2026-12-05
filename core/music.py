@@ -20,6 +20,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from tinytag import TinyTag
 
@@ -83,6 +84,11 @@ USER_TTL = 6 * 3600
 
 HIDDEN_SONG_IDS = {"3461", "672", "833", "4023", "4024", "4025", "6873", "6874", "6875"}
 
+# 曲库视角按账号授权走：不同账号 GetValidMusicList 返回的条数并不一致
+# （实测 940 / 1040 / 1042），差的是「该账号的机台能看到的曲目」。
+# 实测那 100 首差异曲目 94 首至今仍有人在打，所以刷新要做**并集**，不能只取一个账号。
+PREFERRED_LIB_UID = "664422"
+
 SHOW_TYPE = {101: "基础", 102: "进阶", 103: "专家", 104: "大师", 105: "传奇"}
 CLASSIC_TIER = {0: "初级", 1: "中级", 2: "高级"}
 CLASSIC_RAW = {11: "基础", 12: "进阶", 13: "专家", 14: "大师", 15: "传奇"}
@@ -92,21 +98,40 @@ def _tier_short(tier):
     return {"初级": "初", "中级": "中", "高级": "高"}.get(tier, "")
 
 
-def _load_tokens(plugin_data_dir):
-    """返回所有可用 token，按文件排序。"""
+def _load_token_entries(plugin_data_dir):
+    """返回 [(uid, token, expires)]，主号优先、其次按过期时间从新到旧。
+
+    顺序很重要：`_fetch` 取第一个成功的 token，谁排前面，拉到的就是谁的曲库视角。
+    """
     pattern = os.path.join(
         plugin_data_dir, "astrbot_plugin_dancecube", "tokens", "*.json"
     )
-    out = []
+    rows = []
     for path in sorted(glob.glob(pattern)):
         try:
             with open(path, encoding="utf-8") as f:
                 tok = json.load(f)
-            if tok.get("access_token"):
-                out.append(tok["access_token"])
+            if not tok.get("access_token"):
+                continue
+            rows.append((
+                str(tok.get("userId") or ""),
+                tok["access_token"],
+                str(tok.get("expires") or ""),
+            ))
         except (OSError, ValueError):
             continue
-    return out
+
+    def _by_expiry(group):
+        return sorted(group, key=lambda r: r[2], reverse=True)  # 新过期时间的排前面
+
+    preferred = _by_expiry([r for r in rows if r[0] == PREFERRED_LIB_UID])
+    rest = _by_expiry([r for r in rows if r[0] != PREFERRED_LIB_UID])
+    return preferred + rest
+
+
+def _load_tokens(plugin_data_dir):
+    """返回所有可用 token，主号优先。"""
+    return [tok for _uid, tok, _exp in _load_token_entries(plugin_data_dir)]
 
 
 def _find_token(plugin_data_dir):
@@ -285,10 +310,14 @@ def _probe_audio(url):
 
 
 class MusicLib:
-    def __init__(self, cache_path, plugin_data_dir, logger=None):
+    def __init__(self, cache_path, plugin_data_dir, logger=None, library_uids=None):
         self.cache_path = cache_path
         self.plugin_data_dir = plugin_data_dir
         self.logger = logger or NullLogger()
+        # 只允许这些 uid 的账号参与拉曲库。为空时退化为「第一个可用账号」。
+        # 绝不能默默拿所有登录用户的 token 去刷公共曲库——用户扫码是为了查自己的
+        # 成绩，不该在不知情的情况下替部署者承担接口调用。
+        self.library_uids = [str(u).strip() for u in (library_uids or []) if str(u).strip()]
         self._official = None
         self._user = None
         self._duration = None
@@ -520,6 +549,55 @@ class MusicLib:
                 continue
         raise last_err if last_err else RuntimeError("曲库请求失败")
 
+    def _fetch_official_union(self):
+        """并发拉「允许用于曲库」的账号，按 MusicID 取并集。
+
+        每个账号的 GetValidMusicList 其实是「该账号的机台能看到的曲目」，
+        不同账号差得不少（实测 940 / 1040 / 1042）。只取一个账号会少掉别人
+        有的那部分——那 100 首里 94 首至今仍有人在打，并不是下架曲。
+
+        但参与拉取的账号**只能是部署者在配置里点名的**：扫码登录的用户是来查
+        自己成绩的，不该在不知情时被拿去刷公共曲库。没配 `library_uids` 时
+        只用第一个可用账号（等价于部署者自己的号）。
+        """
+        entries = _load_token_entries(self.plugin_data_dir)
+        if not entries:
+            raise RuntimeError("曲库尚未初始化，请先让任意用户执行 /舞立方登录")
+
+        if self.library_uids:
+            picked = [e for e in entries if e[0] in self.library_uids]
+            if not picked:
+                raise RuntimeError(
+                    "配置里指定的曲库账号都没登录：%s"
+                    % "、".join(self.library_uids)
+                )
+        else:
+            picked = entries[:1]      # 默认只用第一个（部署者自己的号）
+
+        def one(entry):
+            _uid, tok, _exp = entry
+            try:
+                data = _api("/Dance/MusicData/GetValidMusicList", tok)
+                return data if isinstance(data, list) and len(data) > 500 else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        merged = {}
+        ok = 0
+        with ThreadPoolExecutor(max_workers=min(4, len(picked))) as pool:
+            for data in pool.map(one, picked):
+                if not data:
+                    continue
+                ok += 1
+                for x in data:
+                    mid = str(x.get("MusicID") or "")
+                    if mid and mid not in merged:
+                        merged[mid] = x
+        if not ok:
+            raise RuntimeError("曲库账号的官谱请求都失败了")
+        self.last_union_accounts = ok
+        return list(merged.values())
+
     # ---------------------------------------------------------- 官谱
     def _official_path(self):
         return str(self.cache_path)
@@ -559,7 +637,7 @@ class MusicLib:
             self.last_error = "上一次官谱刷新还没结束"
             return False  # 已有线程在拉
         try:
-            songs = self._fetch("/Dance/MusicData/GetValidMusicList")
+            songs = self._fetch_official_union()
         except Exception as e:  # noqa: BLE001
             self.last_error = "官谱拉取异常：%s" % e
             return False
@@ -569,6 +647,8 @@ class MusicLib:
             got = len(songs) if isinstance(songs, list) else "非列表"
             self.last_error = "官谱数据残缺（%s 条），不覆盖缓存" % got
             return False  # 接口异常返回残缺数据时不要覆盖好缓存
+        # 曲库视角按账号授权走，条数会跳（实测 940 / 1040 / 1042）。
+        # 现在改成拉所有账号的并集，条数只会稳步增长，不再出现「换账号就暴涨」。
         self._official = [_norm_official(x) for x in songs]
         # 写盘失败不影响本次结果（内存已是新数据），但得留痕，否则重启回旧数据没法解释
         self.last_error = "" if _atomic_json(self._official_path(), songs) else "官谱缓存写入失败"

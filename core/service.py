@@ -221,6 +221,8 @@ class DanceCubeService:
         self._sched_task = None
         self._push = PushStore(str(self.data_dir / "push_targets.json"), logger=self.logger)
         self._r12 = None
+        # 后台任务句柄（自制谱补刷等），持有强引用防止被 GC 提前回收
+        self._bg_tasks: set[asyncio.Task] = set()
         self._ensure_music_cache(bundled_data_dir)
         self._check_config()
 
@@ -1038,6 +1040,11 @@ class DanceCubeService:
     async def push_now(self, ctx: RequestContext, arg: str = ""):
         """手动触发一次「刷新曲库 → 推送变更」，只有主控能用。
 
+        只刷官谱（并集，约 2 秒），不碰自制谱：自制谱要翻 6~7 页、每页歇 0.3 秒，
+        全程还持着 `_LOAD_LOCK`，会把这次请求拖成半分多钟、顺带卡住别人的查询。
+        自制谱变更仍交给 07:30-08:00 的定时任务。想连它一起刷就发
+        `/立即推送 全部`。
+
         当前会话的推送内容走 yield（被动回复），不走 notifier：`_emit` 是
         「攒一条文本、等下一条到来才发」，而 notifier 是独立通道、立刻发出，
         会让推送内容抢在「正在刷新…」前面到达。
@@ -1047,9 +1054,24 @@ class DanceCubeService:
         if not self._is_owner(ctx):
             yield Text("只有主控可以手动推送曲库更新。")
             return
-        yield Text("正在刷新曲库并检查变更…")
+        with_user = (arg or "").strip() in ("全部", "all", "含自制谱")
+        yield Text("正在刷新官谱并检查变更…" if not with_user
+                   else "正在刷新官谱与自制谱并检查变更（自制谱较慢，请稍等）…")
+        lib = self._music_lib()
         try:
-            await self._refresh_libraries()
+            old = await asyncio.to_thread(self._snapshot, lib)
+            ok = await asyncio.to_thread(lib.refresh_official)
+            if not ok:
+                yield Text("官谱刷新失败：%s" % (getattr(lib, "last_error", "") or "原因未知"))
+                return
+            if with_user:
+                ok = await asyncio.to_thread(lib.refresh_user)
+                if not ok:
+                    yield Text("自制谱刷新失败：%s"
+                               % (getattr(lib, "last_error", "") or "原因未知"))
+                    return
+            new = await asyncio.to_thread(self._snapshot, lib)
+            self._record_changes(old, new)
         except Exception as e:  # noqa: BLE001
             yield Text("刷新失败：%s" % safe_error(e))
             return
@@ -1063,6 +1085,38 @@ class DanceCubeService:
             yield Text("曲库更新已推送。")
         else:
             yield Text("推送失败，变更已保留，定时任务稍后会自动重试。")
+        if not with_user:
+            # 自制谱慢（翻页 + 限速），丢后台补刷，别让这条指令继续等
+            self._refresh_user_bg()
+
+    def _refresh_user_bg(self):
+        """后台补刷自制谱；有变更就沿用正常推送通道再发一条。
+
+        刷新期间 `_LOAD_LOCK` 被占，但 `load_user` 在拿不到锁时会退回旧缓存
+        （不报错、不阻塞），对查询的影响只是「晚半分钟看到新曲」。
+        """
+
+        async def run():
+            lib = self._music_lib()
+            try:
+                old = await asyncio.to_thread(self._snapshot, lib)
+                ok = await asyncio.to_thread(lib.refresh_user)
+                if not ok:
+                    self.logger.warning("[dancecube] 自制谱后台刷新失败：%s",
+                                        getattr(lib, "last_error", "") or "原因未知")
+                    return
+                new = await asyncio.to_thread(self._snapshot, lib)
+                self._record_changes(old, new)
+                if not self._push.peek_pending():
+                    return
+                if await self._push_pending():
+                    self.logger.info("[dancecube] 自制谱变更已补推")
+            except Exception as e:  # noqa: BLE001
+                self.logger.warning("[dancecube] 自制谱后台刷新异常：%s", safe_error(e))
+
+        task = asyncio.create_task(run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     # ------------------------------------------------------------ 生命周期
     def _ensure_music_cache(self, bundled_dir):
@@ -1088,6 +1142,8 @@ class DanceCubeService:
                 str(self.data_dir / "music" / "music_library.json"),
                 str(self.data_dir.parent),
                 logger=self.logger,
+                # 只让部署者点名的账号参与拉曲库；没配就只用第一个
+                library_uids=self._cfg().get("library_uids") or [],
             )
         return self._mlib
 
@@ -1168,7 +1224,8 @@ class DanceCubeService:
             )
             await asyncio.sleep(30 * 60)
             ok = await asyncio.to_thread(lib.refresh_official)
-        self.logger.info("[dancecube] 官谱已定时刷新")
+        self.logger.info("[dancecube] 官谱已定时刷新（并集自 %d 个账号）",
+                         getattr(lib, "last_union_accounts", 0))
 
         ok = await asyncio.to_thread(lib.refresh_user)
         while not ok:
@@ -1322,3 +1379,9 @@ class DanceCubeService:
             except Exception:  # noqa: BLE001
                 pass
         self._pending.clear()
+        for task in list(self._bg_tasks):
+            try:
+                task.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._bg_tasks.clear()

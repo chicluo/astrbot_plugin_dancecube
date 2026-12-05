@@ -111,6 +111,9 @@ CLASSIC_TIER = {0: "初级", 1: "中级", 2: "高级"}
 CLASSIC_RAW = {11: "基础", 12: "进阶", 13: "专家", 14: "大师", 15: "传奇"}
 # 曲库里 MusicLev=-1（未标注）时的推断档位：按 MusicLevNew 的多数票
 TIER_GUESS = {11: 0, 12: 0, 13: 1, 14: 2, 15: 2}
+# show+ 谱面的 MusicLev 档位。经典谱是 0/1/2，show+ 用 3/4/5，
+# 同定数撞车时靠它区分（经典 LevNew 13 与 show+ LevNew 103 都可能是定数 13）。
+SHOW_TIER_OLD = {3, 4, 5}
 
 
 def difficulty_name(lev_new, old_lev):
@@ -269,11 +272,16 @@ class Player:
         self._volumes = None
         self._info = None
 
-    def lib_lookup(self, music_id, level):
+    def lib_lookup(self, music_id, level, old=None):
         """用曲库反查 (musicId, 定数) → MusicLevNew。
 
         GetLastPlay / GetMyRankNew 的 MusicLev 是 11-15 的标签，没有 MusicLevNew，
         光靠 LevOld = -1 分不清 show+ 和「没标档位的经典谱」，只能拿曲库对定数。
+
+        同一首歌常有定数相同的多颗谱面（如 Nxde 的经典 LevNew 13 与 show+
+        LevNew 103 都是定数 13），只按定数查会撞车、取到后写入的那颗，
+        把经典谱误判成 show+。传入 old（MusicLevOld）可消歧：经典谱是 0/1/2，
+        show+ 是 3/4/5。
         """
         if self._lib_index is None:
             idx = {}
@@ -282,12 +290,32 @@ class Player:
                     mid = int(s.get("MusicID") or 0)
                     for x in s.get("MusicItemList") or []:
                         lv = int(x.get("MusicLevel") or 0)
-                        if lv:
-                            idx[(mid, lv)] = int(x.get("MusicLevNew") or 0)
+                        ln = int(x.get("MusicLevNew") or 0)
+                        if not (lv and ln):
+                            continue
+                        try:
+                            lo = int(x.get("MusicLev"))
+                        except (TypeError, ValueError):
+                            lo = -1
+                        idx.setdefault((mid, lv), []).append((lo, ln))
             except Exception:
                 pass
             self._lib_index = idx
-        return self._lib_index.get((int(music_id or 0), int(level or 0)))
+        cands = self._lib_index.get((int(music_id or 0), int(level or 0)))
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0][1]
+        if old is not None:
+            try:
+                want_show = int(old) in SHOW_TIER_OLD
+            except (TypeError, ValueError):
+                want_show = False
+            for _lo, ln in cands:
+                if (ln >= 100) == want_show:
+                    return ln
+        # 实在分不出来就取经典谱（LevNew 更小），免得把经典成绩标成 show+
+        return min(ln for _lo, ln in cands)
 
     def _volume_map(self):
         """曲库物量索引：{(MusicID, MusicLevNew): MusicCombo}。"""
@@ -332,7 +360,7 @@ class Player:
 
     def _level_name(self, music_id, level, lev, old):
         """成绩难度名：优先按曲库里的 MusicLevNew 判定，回退到记录自带的值。"""
-        lev_new = self.lib_lookup(music_id, level)
+        lev_new = self.lib_lookup(music_id, level, old)
         if lev_new:
             return difficulty_name(lev_new, old)
         return difficulty_name(lev, old)
