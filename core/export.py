@@ -93,9 +93,12 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all"):
     ws.title = label
     ws.append(HEADERS)
 
-    for idx, s in enumerate(rows, 1):
+    # 序号用 SUBTOTAL(103, ...) 而不是写死 1/2/3：103 = COUNTA + 忽略隐藏行，
+    # 这样在 Excel 里筛选之后序号会自动重排成 1、2、3…，不会留下断号。
+    # 统计范围从 B2 扩到当前行，靠「曲名列非空」计数。
+    for i, s in enumerate(rows, 2):
         ws.append([
-            idx,
+            "=SUBTOTAL(103,$B$2:B%d)" % i,
             safe_cell(s.get("name") or ""),
             s.get("musicId"),
             int(s.get("level") or 0),

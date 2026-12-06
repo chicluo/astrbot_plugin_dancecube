@@ -516,11 +516,28 @@ def build_level(player, lv=12, show_n=30):
     return Image.alpha_composite(img.convert("RGBA"), ov).convert("RGB")
 
 
+def item_by_type(items, item_type, default="-"):
+    """按 ItemType 取 ReplyTextItem 的内容。
+
+    这套接口用 ItemType 表示含义，ReplyTextItemID 是另一套编号
+    （个人胜率 ItemType=13 但 ID=11），别拿 ID 当类型用。
+      13 个人胜率 / 9 团队胜率 / 6 通过歌曲 / 5 游玩次数
+    """
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            if int(it.get("ItemType")) == item_type:
+                v = str(it.get("Content") or "").strip()
+                return v or default
+        except (TypeError, ValueError):
+            continue
+    return default
+
+
 def build(player, mode="b15", lv=12):
     info = player.info()
-    acc = player.account() or {}
-    items = {i.get("ReplyTextItemID"): i.get("Content")
-             for i in (player.stats_items() or []) if isinstance(i, dict)}
+    raw_items = [i for i in (player.stats_items() or []) if isinstance(i, dict)]
     hist = player.history() or []
 
     if mode == "level":
@@ -589,9 +606,8 @@ def build(player, mode="b15", lv=12):
         ("积分", fmt_int(info.get("MusicScore"))),
         ("全国排名", fmt_int(info.get("RankNation"))),
         ("全连率", "%.2f%%" % (float(info.get("ComboPercent") or 0) / 100)),
-        # ReplyTextItemID=5 是官方「游玩次数」的固定项，接口只给 ID + 数值，只能按约定取
-        ("游玩次数", items.get(5) or "-"),
-        ("金币", fmt_int(acc.get("Gold"))),
+        ("游玩次数", item_by_type(raw_items, 5)),
+        ("通过歌曲", item_by_type(raw_items, 6)),
     ])
 
     yy = 300
