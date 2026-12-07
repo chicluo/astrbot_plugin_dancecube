@@ -1,4 +1,6 @@
-﻿pillow>=10.1,<13
+# Python 需要 3.9 或更高：代码用了 `asyncio.to_thread`（3.9 新增）。
+# 3.8 及以下会 ImportError / AttributeError。
+pillow>=10.1,<13
 openpyxl>=3.1,<4
 tinytag>=2.0,<3
 zhconv>=1.4,<2

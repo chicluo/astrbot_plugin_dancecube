@@ -31,9 +31,9 @@ def _http(url, data=None, timeout=25):
     req = urllib.request.Request(url, data=body, headers=headers)
     try:
         with net.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read()
+            return r.status, r.read(net.MAX_API_BYTES + 1)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(net.MAX_API_BYTES + 1)
     except Exception as e:  # noqa: BLE001
         return 0, ("%s: %s" % (type(e).__name__, e)).encode()
 

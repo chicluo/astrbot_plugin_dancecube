@@ -127,6 +127,9 @@ class R12Store:
             "name": x.get("name"), "level": x.get("level"),
             "acc": x.get("acc"), "score": x.get("score"),
             "rating_exact": x.get("rating"), "time": x.get("t"),
+            # 历史样本只收录官谱，但 roll 里的 valid_item 会检查 ownerType，
+            # 漏了这一项整池都会被过滤成空
+            "ownerType": 1,
         } for x in history]
         data, _ = self.roll(data, games)
         if games:
@@ -135,48 +138,44 @@ class R12Store:
         return data
 
     # ---------------------------------------------------------- 构建
-    def build_initial(self, uid, b15, all_scores):
-        """建初始池：B15 之外、历史上战力最高的 12 个谱面（每谱面取最高一次）。
+    def build_by_time(self, uid, b15, all_scores, recent):
+        """按游玩时间重建池：全量成绩滚到 r30 最早一局，再把 r30 滚进去。
 
-        不能用「最近 30 局 top12」——老号最近打的多是低定数曲，那会把池拉得
-        远低于官方稳态（实测 664422 差 81 分）。用全量成绩里 B15 之外的最高
-        12 首，最接近「长期滚动后的稳态」。
+        这个顺序很重要。r30 是「最近打过的 30 局」，它们和更早的成绩之间
+        可能隔着几百局的空档；如果直接从全量成绩一路滚到底，池里会混进
+        那段时间里的成绩，等于用「当时的我」去填「现在的池」。
+        先滚到 r30 的起点、再滚 r30，得到的才是「打完这 30 局之后」的池。
         """
-        used = set()
-        for s in (b15 or []):
-            used.add((str(s.get("name") or ""), int(s.get("level") or 0)))
-        best = {}
-        for s in (all_scores or []):
-            if not valid_item(s):
-                continue
-            key = (str(s.get("name") or ""), int(s.get("level") or 0))
-            if key in used:
-                continue
-            r = s.get("rating_exact") or s.get("rating") or 0
-            if r <= 0:
-                continue
-            if key not in best or r > best[key][0]:
-                best[key] = (r, s)
-        picks = sorted(best.values(), key=lambda z: -z[0])[:POOL_N]
-        pool = []
-        for r, x in picks:
-            pool.append({
-                "name": x.get("name"), "level": x.get("level"),
-                "acc": x.get("acc"), "score": x.get("score"),
-                "rating": round(r, 4),
-                "play_time": x.get("time"),
-            })
         data = {
             "uid": str(uid),
             "created": _now(),
             "updated": _now(),
-            "source": "init_best",
+            "source": "time_roll",
             "b15_sum": round(b15_sum_of(b15), 4),
-            "pool": pool,
-            "last_play": max((x.get("time") or "" for x in (all_scores or [])), default=""),
+            "pool": [],
+            "last_play": "",
             "events": [],
             "gap": False,
         }
+        # 两批都先按时间升序：roll 假定输入是时序的
+        hist = sorted(
+            (g for g in (all_scores or []) if valid_item(g)),
+            key=lambda x: x.get("time") or "")
+        tail = sorted(
+            (g for g in (recent or []) if valid_item(g)),
+            key=lambda x: x.get("time") or "")
+
+        # r30 最早那一局之前的历史，才配进「初始池」
+        cut = tail[0].get("time") if tail else ""
+        head = [g for g in hist if (g.get("time") or "") < cut] if cut else hist
+
+        data, _ = self.roll(data, head)
+        data, _ = self.roll(data, tail)
+        if tail:
+            data["last_play"] = tail[-1].get("time") or ""
+        elif head:
+            data["last_play"] = head[-1].get("time") or ""
+        data["history_len"] = len(head) + len(tail)
         return data
 
     # ---------------------------------------------------------- 轮动

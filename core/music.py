@@ -149,7 +149,7 @@ def _api(path, token, params=None):
         url, headers={"User-Agent": UA, "Authorization": "Bearer " + token}
     )
     with net.urlopen(req, timeout=40) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+        return net.read_json_body(r)
 
 
 def _atomic_json(path, data):

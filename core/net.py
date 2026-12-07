@@ -4,6 +4,7 @@
 默认开启证书校验；个别部署环境若真的撞上证书链问题，可把配置项
 `insecure_tls` 打开，退回旧行为（关闭校验），日志会提示风险。
 """
+import json
 import re
 import ssl
 import urllib.parse
@@ -30,6 +31,28 @@ _ALLOWED_HOST_RE = re.compile(
 
 _VERIFY = True
 
+# API 响应体上限：正常接口几十到几百 KB，2MB 足够，超了直接断
+MAX_API_BYTES = 2 << 20
+
+
+class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """重定向时重新过一遍白名单。
+
+    默认的 HTTPRedirectHandler 会静默跟随 301/302，而 host_allowed() 只在
+    发起前查一次——白名单主机 302 到任意地址都会被放行。这里每一跳都重查，
+    并禁止 https 降级成 http。
+
+    只在真的发生重定向时才介入，正常请求零开销。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not host_allowed(newurl):
+            raise ValueError("重定向目标不在白名单：%s" % newurl[:80])
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = None
+
 
 def set_verify_tls(verify):
     global _VERIFY
@@ -50,7 +73,26 @@ def ctx():
 
 
 def urlopen(req, timeout=30, context=None):
-    return urllib.request.urlopen(req, timeout=timeout, context=context or ctx())
+    # context 只能通过 HTTPSHandler 传进去，OpenerDirector.open 不认这个参数。
+    # build_opener 每次新建一个 handler 链，开销在微秒级，相对于一次 HTTPS
+    # 往返可以忽略——换来的收益是重定向每一跳都会重新过白名单。
+    opener = urllib.request.build_opener(
+        _GuardedRedirectHandler,
+        urllib.request.HTTPSHandler(context=context or ctx()),
+    )
+    return opener.open(req, timeout=timeout)
+
+
+def read_json_body(resp, max_bytes=MAX_API_BYTES):
+    """读响应体并解析 JSON，超限即停。
+
+    read(n) 一次拿够 n 字节就返回，不多读——和裸 read() 一样快，
+    但上游返回异常大响应时不会把内存吃满。
+    """
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("响应体超过上限 %d KB" % (max_bytes // 1024))
+    return json.loads(raw.decode("utf-8", "replace"))
 
 
 def host_allowed(url):

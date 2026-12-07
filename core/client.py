@@ -184,10 +184,9 @@ class Api:
         })
         try:
             with net.urlopen(req, timeout=timeout) as r:
-                raw = r.read()
-                return r.status, json.loads(raw.decode("utf-8", "replace"))
+                return r.status, net.read_json_body(r)
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
+            body = e.read(net.MAX_API_BYTES + 1).decode("utf-8", "replace")
             try:
                 return e.code, json.loads(body)
             except json.JSONDecodeError:

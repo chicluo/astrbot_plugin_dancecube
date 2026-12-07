@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 from . import NullLogger
 from . import catalog as dc_catalog
@@ -79,7 +80,9 @@ class RequestContext:
     # 框架原始 event，仅用于「被动回复」：QQ 官方通道对主动消息限制很严，
     # 群聊里主动推送会直接返回「无权限」，能拿到 event 就必须走它回复。
     # core 层只把它原样传给 notifier，不读任何属性，保持框架无关。
-    raw: object | None = None
+    # 用 Optional 而不是 `object | None`：后者要 Python 3.10，
+    # 为了一行类型注解把整个插件的门槛抬到 3.10 不划算。
+    raw: Optional[object] = None
 
 
 # ---------------------------------------------------------------- 小工具
@@ -223,6 +226,8 @@ class DanceCubeService:
         self._r12 = None
         # 后台任务句柄（自制谱补刷等），持有强引用防止被 GC 提前回收
         self._bg_tasks: set[asyncio.Task] = set()
+        # 正在后台建 R12 池的 uid，用来挡住重复触发
+        self._r12_building: set[str] = set()
         self._ensure_music_cache(bundled_data_dir)
         self._check_config()
 
@@ -581,6 +586,23 @@ class DanceCubeService:
             return
         try:
             if mode == "r12":
+                store = self._r12_store()
+                uid = str(player.uid)
+                if store.load(uid) is None:
+                    # 首次建池要拉全量成绩 + r30，几百到几千条记录滚一遍，
+                    # 实测最坏 6 秒左右。丢后台算，别让用户干等——
+                    # 算完再发指令就能直接出图。
+                    if uid in self._r12_building:
+                        yield Text("R12 池正在计算中，请约 10 秒后再试。")
+                        return
+                    task = asyncio.create_task(self._r12_build_bg(player))
+                    self._r12_building.add(uid)
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
+                    task.add_done_callback(lambda _t: self._r12_building.discard(uid))
+                    yield Text("首次使用需要按你的历史成绩建立 R12 池，"
+                               "正在计算中，请约 10 秒后再试。")
+                    return
                 pool = await asyncio.to_thread(self._r12_update, player)
                 img = await asyncio.to_thread(build_r12, player, pool)
                 out = self._tmp_path("r12", ctx.user_id)
@@ -602,10 +624,41 @@ class DanceCubeService:
             self._r12 = R12Store(str(self.data_dir))
         return self._r12
 
+    async def _r12_build_bg(self, player):
+        """后台建首次池，成功后落盘；失败只记日志，下次再触发会重来。"""
+        uid = str(player.uid)
+        try:
+            data = await asyncio.to_thread(self._r12_build, player)
+            await asyncio.to_thread(self._r12_store().save, uid, data)
+            self.logger.info(
+                "[dancecube] R12 池已建立（%s）：uid=%s 滚动 %d 局 -> 池 %d 条",
+                data.get("source"), uid, data.get("history_len") or 0,
+                len(data.get("pool") or []))
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning("[dancecube] R12 建池失败（uid=%s）：%s",
+                                uid, safe_error(e))
+
+    def _r12_build(self, player):
+        """首次建池：优先离线历史样本，否则按「滚到 r30 起点 → 再滚 r30」。"""
+        store = self._r12_store()
+        uid = str(player.uid)
+        b15 = b15_for_rating(player, 15)
+        history = store.load_history(uid)
+        if history:
+            data = store.build_from_history(uid, b15, history)
+        else:
+            data = store.build_by_time(
+                uid, b15,
+                player.scores() or [],
+                player.recent_songs() or [])
+        data["b15_sum"] = round(b15_sum_of(b15), 4)
+        return data
+
     def _r12_update(self, player):
         """把上次出图之后新打的局滚进 R12 池，返回最新池数据。
 
-        新玩家第一次调用时用「最近 30 局官谱（ACC≥70）的战力 top12」建初始池。
+        正常情况下池由 `_r12_build_bg` 事先建好；这里保留一段兜底，
+        防止竞态下走到「池不存在」时直接崩掉。
         """
         store = self._r12_store()
         uid = str(player.uid)
@@ -616,32 +669,11 @@ class DanceCubeService:
         b15_sum = round(b15_sum_of(b15), 4)
         data = store.load(uid)
         if data is None:
-            # 优先用离线收集的历史逐局样本从空池滚一遍，那是最接近官方稳态的池；
-            # 没有历史样本时退化成「B15 外历史 top12 + 最近 30 局滚动」。
-            history = store.load_history(uid)
-            if history:
-                data = store.build_from_history(uid, b15, history)
-                data["b15_sum"] = b15_sum
-                store.save(uid, data)
-                self.logger.info(
-                    "[dancecube] R12 池按历史样本重建：uid=%s %d 局 -> 池 %d 条",
-                    uid, data.get("history_len") or 0, len(data.get("pool") or []))
-                return data
-            all_scores = player.scores() or []
-            data = store.build_initial(uid, b15, all_scores)
+            data = self._r12_build(player)
             data["b15_sum"] = b15_sum
-            # 初始池只覆盖「历史高分」，最近这 30 局可能还没进去，先滚一遍，
-            # 否则第一次出图看到的池全是老成绩（预测也会偏低）。
-            recent_sorted = sorted(
-                (x for x in recent if (x.get("time") or "")),
-                key=lambda x: x.get("time") or "")
-            if recent_sorted:
-                data, _ = store.roll(data, recent_sorted)
-                data["last_play"] = max(x.get("time") or "" for x in recent_sorted)
-                data["b15_sum"] = b15_sum
             store.save(uid, data)
-            self.logger.info("[dancecube] R12 初始池已建立：uid=%s 池 %d 条",
-                             uid, len(data.get("pool") or []))
+            self.logger.info("[dancecube] R12 池即时建立（%s）：uid=%s 池 %d 条",
+                             data.get("source"), uid, len(data.get("pool") or []))
             return data
 
         # 老版本建的池里可能还留着定数 20/0 的曲目——那时还没这条口径。
