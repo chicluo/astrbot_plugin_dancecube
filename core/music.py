@@ -139,7 +139,13 @@ def _find_token(plugin_data_dir):
     return tokens[0] if tokens else None
 
 
-def _api(path, token, params=None):
+# 自制谱是按页拉的，pagesize=1000 时单页实测 2.5MB 上下（2B 的曲名、标签、
+# 音频直链都在里面）。用 _api 默认的 2MB 上限会直接把每一页都判成超限，
+# 自制谱永远刷不进去，所以这里单独放宽到 8MB。
+USER_PAGE_MAX_BYTES = 8 << 20
+
+
+def _api(path, token, params=None, max_bytes=None):
     if not token:
         raise RuntimeError("曲库尚未初始化，请先让任意用户执行 /舞立方登录")
     url = BASE + path
@@ -149,7 +155,7 @@ def _api(path, token, params=None):
         url, headers={"User-Agent": UA, "Authorization": "Bearer " + token}
     )
     with net.urlopen(req, timeout=40) as r:
-        return net.read_json_body(r)
+        return net.read_json_body(r, max_bytes=max_bytes or net.MAX_API_BYTES)
 
 
 def _atomic_json(path, data):
@@ -535,15 +541,19 @@ class MusicLib:
                 r["kbps"] = round(b * 8 / d / 1000)
         return records
 
-    def _fetch(self, path, params=None):
-        """依次尝试所有已登录用户 token，避免单个凭证失效就把曲库查死。"""
+    def _fetch(self, path, params=None, max_bytes=None):
+        """依次尝试所有已登录用户 token，避免单个凭证失效就把曲库查死。
+
+        max_bytes 只对「响应体天生很大」的接口放宽（自制谱单页 2.5MB），
+        其余仍走 net.MAX_API_BYTES。
+        """
         tokens = _load_tokens(self.plugin_data_dir)
         if not tokens:
             raise RuntimeError("曲库尚未初始化，请先让任意用户执行 /舞立方登录")
         last_err = None
         for tok in tokens:
             try:
-                return _api(path, tok, params)
+                return _api(path, tok, params, max_bytes=max_bytes)
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 continue
@@ -704,6 +714,7 @@ class MusicLib:
             d = self._fetch(
                 "/Dance/api/Goods/GetGoodsMusic",
                 {"page": page, "pagesize": 1000, "orderby": 3, "ordertype": 2},
+                max_bytes=USER_PAGE_MAX_BYTES,
             )
             lst = (d or {}).get("List") or []
             if not lst:

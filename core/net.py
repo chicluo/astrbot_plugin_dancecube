@@ -72,15 +72,37 @@ def ctx():
     return c
 
 
+# opener 缓存：建一次反复用，避免每个请求都重新组装 handler 链。
+# 缓存要跟 `_VERIFY` 绑定——只按「有没有缓存」判断的话，切换 insecure_tls
+# 之后仍旧命中旧 opener，context 会静默留在上一个状态。
+_opener_cache = None
+_opener_verified = None
+
+
+def _opener():
+    """取（必要时重建）带白名单重定向校验的 opener。"""
+    global _opener_cache, _opener_verified
+    if _opener_cache is None or _opener_verified != _VERIFY:
+        _opener_cache = urllib.request.build_opener(
+            _GuardedRedirectHandler,
+            urllib.request.HTTPSHandler(context=ctx()),
+        )
+        _opener_verified = _VERIFY
+    return _opener_cache
+
+
 def urlopen(req, timeout=30, context=None):
     # context 只能通过 HTTPSHandler 传进去，OpenerDirector.open 不认这个参数。
-    # build_opener 每次新建一个 handler 链，开销在微秒级，相对于一次 HTTPS
-    # 往返可以忽略——换来的收益是重定向每一跳都会重新过白名单。
-    opener = urllib.request.build_opener(
-        _GuardedRedirectHandler,
-        urllib.request.HTTPSHandler(context=context or ctx()),
-    )
-    return opener.open(req, timeout=timeout)
+    # build_opener 会按类型匹配把默认的 HTTPSHandler / HTTPRedirectHandler
+    # 换成我们这两个，所以 context 不会被静默丢弃。
+    if context is not None:
+        # 调用方显式指定 context 时不能走缓存（少见，但要留这个口子）
+        opener = urllib.request.build_opener(
+            _GuardedRedirectHandler,
+            urllib.request.HTTPSHandler(context=context),
+        )
+        return opener.open(req, timeout=timeout)
+    return _opener().open(req, timeout=timeout)
 
 
 def read_json_body(resp, max_bytes=MAX_API_BYTES):

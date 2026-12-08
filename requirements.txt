@@ -1,6 +1,11 @@
 # Python 需要 3.9 或更高：代码用了 `asyncio.to_thread`（3.9 新增）。
 # 3.8 及以下会 ImportError / AttributeError。
-pillow>=10.1,<13
+#
+# pillow 不设上限：AstrBot 自己是 `pillow>=11.2.1` 无上限，reportlab 又要求
+# `pillow>=13.0.0`。这里只要卡一个上限（比如曾经写的 `<13`），市场解析依赖
+# 时就会和 AstrBot 的核心约束打架，判定成「装不出可用环境」直接拒收。
+# 跟随上游、只管下限。
+pillow>=10.1
 openpyxl>=3.1,<4
 tinytag>=2.0,<3
 zhconv>=1.4,<2

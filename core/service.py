@@ -34,7 +34,7 @@ from .export import EXPORT_KINDS, export_scores
 from .image_r12 import build_r12
 from .profile_image import build_info
 from .push import PushStore
-from .r12 import R12Store, b15_for_rating, b15_sum_of
+from .r12 import R12Store, b15_for_rating, b15_sum_of, valid_item
 from .safe import safe_error
 
 PLUGIN_NAME = "astrbot_plugin_dancecube"
@@ -147,7 +147,20 @@ _MISSING = object()
 
 
 def _harden_nt(path, is_dir):
-    """Windows 上 os.chmod 不映射到 NTFS ACL，改用 icacls 收紧到当前用户 + SYSTEM + Administrators。"""
+    """Windows 上 os.chmod 不映射到 NTFS ACL，改用 icacls 收紧凭据文件权限。
+
+    为什么需要调外部命令：token 文件存的是用户凭证，`os.chmod` 在 Windows
+    上只改只读位、改不动 ACL，唯一不引入额外依赖的办法就是系统自带的
+    `icacls`。目标是把继承来的权限去掉，只留「当前用户 / SYSTEM /
+    Administrators」三个主体可读写。
+
+    安全性约束（审计 PYT002 关注的这几点）：
+    - 命令名硬编码为 `icacls`，不从配置或用户输入里取
+    - 参数以 list 传入且 `shell=False`（默认），不做字符串拼接，
+      路径里带空格、引号、`&` 也不会被解释成第二条命令
+    - `cwd` 固定到系统目录，避免当前工作目录里有同名 `icacls.exe` 被优先执行
+    - 超时 10 秒，输出丢弃；任何异常都吞掉——权限收紧失败不该影响插件运行
+    """
     try:
         import subprocess
         user = os.environ.get("USERNAME", "")
@@ -159,7 +172,13 @@ def _harden_nt(path, is_dir):
         args = ["icacls", str(path), "/inheritance:r"]
         for who in (owner, "SYSTEM", "Administrators"):
             args += ["/grant:r", "%s:%s" % (who, rights)]
-        subprocess.run(args, capture_output=True, timeout=10)
+        subprocess.run(
+            args,
+            capture_output=True,
+            timeout=10,
+            shell=False,           # 显式写出来，避免以后被误改
+            cwd=os.environ.get("SystemRoot") or None,
+        )
     except Exception:  # noqa: BLE001
         pass
 
@@ -690,9 +709,25 @@ class DanceCubeService:
         last = data.get("last_play") or ""
         new = [x for x in recent if (x.get("time") or "") > last]
         new.sort(key=lambda x: x.get("time") or "")
-        # 最近 30 局覆盖不到上次进度，说明中间有漏，标记出来
+        # 最近 30 局覆盖不到上次进度，说明中间有漏。
         earliest = min((x.get("time") or "" for x in recent), default="")
-        data["gap"] = bool(last and earliest and earliest > last)
+        has_gap = bool(last and earliest and earliest > last)
+        data["gap"] = has_gap
+        if has_gap:
+            # r30 最早那一局比上次进度还晚 → 中间这段没人补。
+            # r30 只回最近 30 局，够不着那段；但全量成绩里有每首歌
+            # 打出最高分那次的游玩时间，用它把空档补上，别让池子凭空跳过
+            # 几百局（那会让池一直停在旧状态）。
+            filler = self._r12_fill_gap(player, last, earliest)
+            if filler:
+                data, _ = store.roll(data, filler)
+                # 补完先落盘：下面 `if new` 不成立时（r30 一条都没新增）
+                # 也得让补空档的结果留下，否则下次又要重补一遍
+                data["b15_sum"] = b15_sum
+                store.save(uid, data)
+                self.logger.info(
+                    "[dancecube] R12 补空档：uid=%s %s ~ %s 共 %d 局",
+                    uid, last, earliest, len(filler))
         if new:
             data, events = store.roll(data, new)
             data["last_play"] = max((x.get("time") or "" for x in recent), default=last)
@@ -701,6 +736,29 @@ class DanceCubeService:
             self.logger.info("[dancecube] R12 池滚动：uid=%s 新增 %d 局，池 %d 条",
                              uid, len(new), len(data.get("pool") or []))
         return data
+
+    def _r12_fill_gap(self, player, since, until):
+        """取出 (since, until) 之间能补进池的局，按时间升序。
+
+        用全量成绩来补：它只保留每首歌最高分那次的游玩时间，所以这里拿到的
+        是「这段时间里打出的最好成绩」，不是完整回放——但比直接跳过这段
+        空档强得多，至少池不会停在几百局之前的状态。
+
+        `until` 取 r30 最早那一局的时间，且用严格小于，避免和随后滚入的
+        r30 重复计入同一局。
+        """
+        try:
+            scores = player.scores() or []
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning("[dancecube] 补空档时拉全量成绩失败：%s", safe_error(e))
+            return []
+        out = [
+            g for g in scores
+            if valid_item(g)
+            and since < (g.get("time") or "") < until
+        ]
+        out.sort(key=lambda x: x.get("time") or "")
+        return out
 
     def _snapshot_ratio(self, player, mode):
         """【推算战力公式用，不影响任何用户可见的功能】
@@ -1193,17 +1251,22 @@ class DanceCubeService:
         self.logger.info("[dancecube] 曲库定时刷新已启动（07:30-08:00 刷新，08:30-09:00 推送）")
 
     async def _scheduler_loop(self):
-        """每分钟醒一次，按「今天做过没有」决定要不要刷新/推送。
+        """按「今天做过没有」决定要不要刷新/推送。
 
         不能用「睡到 07:xx → 刷新 → 再睡到 08:xx」这种一次性的长 sleep：
         中间只要重启一次，长 sleep 就被 CancelledError 掐断，当天的推送会整段丢掉
         （2026-11-27 就是重启了三次，08:00 没推）。进度落在 push_targets.json 里，
         重启后能接着做。
+
+        空闲时每 5 分钟醒一次就够——刷新和推送各自只有一个时间窗，
+        1 分钟的精度毫无意义，反而让整点附近白转几百圈；临近窗口
+        （±10 分钟）再加密到 30 秒，保证窗口开启后不会等太久。
         """
         # 刷新落在 07:30-08:00，推送落在 08:30-09:00，各自每天固定一次
         refresh_at = None
         push_at = None
         while True:
+            sleep_s = 300
             try:
                 now = datetime.now()
                 today = now.strftime("%Y-%m-%d")
@@ -1228,47 +1291,79 @@ class DanceCubeService:
                         push_at = now
                 if prog["pushed"] != today and now >= push_at:
                     # 只有真的推出去了才记进度；全部失败时 _push_pending 会保留
-                    # pending，这里不写 pushed，下一分钟自动重试
+                    # pending，下一轮自动重试
                     if await self._push_pending():
                         self._push.set_progress("pushed", today)
                         self.logger.info("[dancecube] 今日曲库推送已完成")
                     else:
                         # 留个痕：否则「框架静默 skip」和「根本没跑」在日志里分不清
                         self.logger.info(
-                            "[dancecube] 今日曲库推送未完成，%d 秒后重试", 60
-                        )
+                            "[dancecube] 今日曲库推送未完成，最快 %d 秒后重试", 30)
+
+                # 还没到点的任务，按「离最近的窗口还有多久」决定醒来间隔：
+                # 10 分钟内 → 30 秒；否则 5 分钟
+                pending = []
+                if prog["refreshed"] != today and refresh_at:
+                    pending.append(refresh_at)
+                if prog["pushed"] != today and push_at:
+                    pending.append(push_at)
+                if pending:
+                    nearest = min(pending)
+                    left = (nearest - now).total_seconds()
+                    if 0 <= left <= 600:
+                        sleep_s = 30
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
                 self.logger.warning("[dancecube] 定时任务异常：%s", e)
 
-            await asyncio.sleep(60)
+            await asyncio.sleep(sleep_s)
+
+    async def _refresh_with_backoff(self, lib, fn, label):
+        """失败后退避重试：1、2、4、8、16 分钟，总预算 30 分钟。
+
+        原来是固定 sleep 30 分钟重试，两个问题：
+        - 第一次失败就要干等半小时，期间推送被这条协程挡住
+        - 半小时后又失败一次，当天基本没机会了
+
+        指数退避既能在「偶发网络抖动」时几秒内恢复，又不会在
+        「接口真的挂了」时把日志刷爆（总预算封顶）。
+        """
+        delays = [60, 120, 240, 480, 960]
+        ok = await asyncio.to_thread(fn)
+        for i, wait in enumerate(delays, 1):
+            if ok:
+                return True
+            self.logger.warning(
+                "[dancecube] %s刷新失败（第 %d 次），%d 分钟后再试（%s）",
+                label, i, wait // 60, getattr(lib, "last_error", "") or "原因未知")
+            await asyncio.sleep(wait)
+            ok = await asyncio.to_thread(fn)
+        if not ok:
+            self.logger.error(
+                "[dancecube] %s刷新连续失败 %d 次，今天的曲库停在旧数据（%s）",
+                label, len(delays) + 1,
+                getattr(lib, "last_error", "") or "原因未知")
+        return ok
 
     async def _refresh_libraries(self):
-        """官谱先刷、再刷自制谱；刷新前后各拍一次快照，差异记入 pending。"""
+        """官谱先刷、再刷自制谱；刷新前后各拍一次快照，差异记入 pending。
+
+        两种谱面互相独立：官谱失败不该连累自制谱，反之亦然。
+        """
         lib = self._music_lib()
         old = await asyncio.to_thread(self._snapshot, lib)
-        ok = await asyncio.to_thread(lib.refresh_official)
-        while not ok:
-            self.logger.warning(
-                "[dancecube] 官谱定时刷新失败，30 分钟后重试（%s）",
-                getattr(lib, "last_error", "") or "原因未知",
-            )
-            await asyncio.sleep(30 * 60)
-            ok = await asyncio.to_thread(lib.refresh_official)
-        self.logger.info("[dancecube] 官谱已定时刷新（并集自 %d 个账号）",
-                         getattr(lib, "last_union_accounts", 0))
 
-        ok = await asyncio.to_thread(lib.refresh_user)
-        while not ok:
-            self.logger.warning(
-                "[dancecube] 自制谱定时刷新失败，30 分钟后重试（%s）",
-                getattr(lib, "last_error", "") or "原因未知",
-            )
-            await asyncio.sleep(30 * 60)
-            ok = await asyncio.to_thread(lib.refresh_user)
-        self.logger.info("[dancecube] 自制谱已定时刷新")
+        ok = await self._refresh_with_backoff(lib, lib.refresh_official, "官谱")
+        if ok:
+            self.logger.info("[dancecube] 官谱已定时刷新（并集自 %d 个账号）",
+                             getattr(lib, "last_union_accounts", 0))
 
+        ok = await self._refresh_with_backoff(lib, lib.refresh_user, "自制谱")
+        if ok:
+            self.logger.info("[dancecube] 自制谱已定时刷新")
+
+        # 哪怕有一个失败了，也要把成功的部分记下来，否则今天的变更白丢
         new = await asyncio.to_thread(self._snapshot, lib)
         self._record_changes(old, new)
 
