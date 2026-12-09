@@ -1,5 +1,22 @@
 # 更新日志
 
+## 1.1.8 — 2026-12-09
+
+### 安全
+
+- **凭据权限收紧改为纯 Win32 API，不再调用外部命令**（审计 PYT002）。原来用 `icacls` 加固 token 目录/文件权限，被插件市场的静态扫描判为高风险——那条规则只看有没有调子进程，不看参数怎么传、有没有开 shell，加注释解释也没用。现在改成 ctypes 直接调 `advapi32`：`OpenProcessToken` 取当前用户 SID，连同 `SYSTEM`（S-1-5-18）、`Administrators`（S-1-5-32-544）一起用 `SetEntriesInAclW` 建 ACL，再由 `SetNamedSecurityInfoW` 写回并标记为 protected。
+  - 路径原样传给 API，没有命令行解析这一层，反而比调 `icacls` 更干净。
+  - 踩过一个坑：**只标记 protected 而不设显式 ACE**，结果是「No permissions are set」——NTFS 会把它解释成 Everyone 完全控制，比原来更糟。必须两步一起做。
+  - 实测效果与原 `icacls` 等价：文件 `admin:(F) / SYSTEM:(F) / Administrators:(F)`，目录带 `(OI)(CI)` 继承，真实 token 目录与文件均已验证。
+
+### 其他
+
+- **`metadata.yaml` 补 `short_desc`**：市场卡片上的一句话简介，`desc` 用作详情页长描述。
+
+### 数据
+
+- 曲库镜像同步：自制谱点赞数与作者名变更（6110 条，条数不变）
+
 ## 1.1.7 — 2026-12-09
 
 ### 修复

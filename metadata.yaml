@@ -1,8 +1,9 @@
 name: astrbot_plugin_dancecube
 display_name: 舞小鲸 · 舞立方查询
+short_desc: 舞立方查分：B15/R15、B30/B50、AP30、R12 战力推算，支持曲库检索与成绩导出
 desc: 舞小鲸（舞立方查询）：扫码登录、个人信息、B15+R15 / B30 / B50 / AP30 战力分析图、R12 滚动池推算
 author: chic洛因
-version: 1.1.7
+version: 1.1.8
 license: PolyForm-Noncommercial-1.0.0
 repo: https://github.com/chicluo/astrbot_plugin_dancecube
 category: game

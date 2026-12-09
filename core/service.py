@@ -147,38 +147,132 @@ _MISSING = object()
 
 
 def _harden_nt(path, is_dir):
-    """Windows 上 os.chmod 不映射到 NTFS ACL，改用 icacls 收紧凭据文件权限。
+    """Windows 上收紧凭据文件的 NTFS 权限。
 
-    为什么需要调外部命令：token 文件存的是用户凭证，`os.chmod` 在 Windows
-    上只改只读位、改不动 ACL，唯一不引入额外依赖的办法就是系统自带的
-    `icacls`。目标是把继承来的权限去掉，只留「当前用户 / SYSTEM /
-    Administrators」三个主体可读写。
+    背景：token 文件存的是用户凭证，但 `os.chmod` 在 Windows 上只改只读位、
+    动不了 ACL。
 
-    安全性约束（审计 PYT002 关注的这几点）：
-    - 命令名硬编码为 `icacls`，不从配置或用户输入里取
-    - 参数以 list 传入且 `shell=False`（默认），不做字符串拼接，
-      路径里带空格、引号、`&` 也不会被解释成第二条命令
-    - `cwd` 固定到系统目录，避免当前工作目录里有同名 `icacls.exe` 被优先执行
-    - 超时 10 秒，输出丢弃；任何异常都吞掉——权限收紧失败不该影响插件运行
+    为什么不用 icacls：路径要交给命令行解析，多一层注入面；而且插件市场
+    的静态扫描把「调用外部子进程」一律判高风险（PYT002），不看上下文。
+    这里直接走 advapi32，路径原样传给 API，没有命令行解析这一层。
+
+    做法：先按「当前用户 / SYSTEM / Administrators 三个主体完全控制」建一个
+    新 ACL，再把 DACL 标记为 protected 一并写回——两步必须一起做。
+    只标记 protected 而不设显式 ACE 的话，结果是「没有权限项」，
+    NTFS 会把它解释成 Everyone 完全控制，比原来更糟。
+
+    任何异常都吞掉——权限收紧失败不该影响插件运行。
     """
+    if os.name != "nt":
+        return
     try:
-        import subprocess
-        user = os.environ.get("USERNAME", "")
-        domain = os.environ.get("USERDOMAIN", "")
-        owner = ("%s\\%s" % (domain, user)) if domain and user else user
-        if not owner:
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+        SE_FILE_OBJECT = 1
+        DACL_SECURITY_INFORMATION = 0x00000004
+        PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+        GRANT_ACCESS = 1
+        TRUSTEE_IS_SID = 0
+        TRUSTEE_IS_UNKNOWN = 0
+        FILE_ALL_ACCESS = 0x1F01FF
+        # 目录要继承给子项；文件不继承
+        inherit = 0x03 if is_dir else 0x00
+
+        class TRUSTEE_W(ctypes.Structure):
+            _fields_ = [
+                ("pMultipleTrustee", ctypes.c_void_p),
+                ("MultipleTrusteeOperation", ctypes.c_int),
+                ("TrusteeForm", ctypes.c_int),
+                ("TrusteeType", ctypes.c_int),
+                ("ptstrName", ctypes.c_void_p),
+            ]
+
+        class EXPLICIT_ACCESS_W(ctypes.Structure):
+            _fields_ = [
+                ("grfAccessPermissions", wintypes.DWORD),
+                ("grfAccessMode", wintypes.DWORD),
+                ("grfInheritance", wintypes.DWORD),
+                ("Trustee", TRUSTEE_W),
+            ]
+
+        # 把用户名/SID 字符串转成 SID 指针
+        advapi32.ConvertStringSidToSidW.argtypes = [
+            ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+
+        # Well-known SIDs：SYSTEM=S-1-5-18，Administrators=S-1-5-32-544
+        sid_strings = ["S-1-5-18", "S-1-5-32-544"]
+
+        # 当前用户：先取 token 里的 User SID
+        try:
+            import ctypes.wintypes as wt
+            token = ctypes.c_void_p()
+            advapi32.OpenProcessToken.argtypes = [
+                ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            if advapi32.OpenProcessToken(
+                    kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+                buf = ctypes.create_string_buffer(1024)
+                size = wintypes.DWORD(1024)
+                advapi32.GetTokenInformation.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                    wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+                # TokenUser = 1
+                if advapi32.GetTokenInformation(
+                        token, 1, buf, 1024, ctypes.byref(size)):
+                    sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+                    strbuf = ctypes.c_wchar_p()
+                    advapi32.ConvertSidToStringSidW.argtypes = [
+                        ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+                    if advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(strbuf)):
+                        sid_strings.insert(0, strbuf.value)
+                        kernel32.LocalFree(strbuf)
+                kernel32.CloseHandle(token)
+        except Exception:  # noqa: BLE001
+            pass
+
+        sids = []
+        for s in sid_strings:
+            p = ctypes.c_void_p()
+            if advapi32.ConvertStringSidToSidW(s, ctypes.byref(p)) and p:
+                sids.append(p)
+        if not sids:
             return
-        rights = "(OI)(CI)F" if is_dir else "F"
-        args = ["icacls", str(path), "/inheritance:r"]
-        for who in (owner, "SYSTEM", "Administrators"):
-            args += ["/grant:r", "%s:%s" % (who, rights)]
-        subprocess.run(
-            args,
-            capture_output=True,
-            timeout=10,
-            shell=False,           # 显式写出来，避免以后被误改
-            cwd=os.environ.get("SystemRoot") or None,
-        )
+
+        entries = (EXPLICIT_ACCESS_W * len(sids))()
+        for i, sid in enumerate(sids):
+            entries[i].grfAccessPermissions = FILE_ALL_ACCESS
+            entries[i].grfAccessMode = GRANT_ACCESS
+            entries[i].grfInheritance = inherit
+            entries[i].Trustee.pMultipleTrustee = None
+            entries[i].Trustee.MultipleTrusteeOperation = 0
+            entries[i].Trustee.TrusteeForm = TRUSTEE_IS_SID
+            entries[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN
+            entries[i].Trustee.ptstrName = ctypes.cast(sid, ctypes.c_void_p)
+
+        new_acl = ctypes.c_void_p()
+        advapi32.SetEntriesInAclW.argtypes = [
+            ctypes.c_ulong, ctypes.POINTER(EXPLICIT_ACCESS_W),
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        rc = advapi32.SetEntriesInAclW(
+            len(sids), entries, None, ctypes.byref(new_acl))
+
+        if rc == 0 and new_acl:
+            advapi32.SetNamedSecurityInfoW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_int, wintypes.DWORD,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            advapi32.SetNamedSecurityInfoW(
+                str(path), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, new_acl, None)
+            kernel32.LocalFree(new_acl)
+        for sid in sids:
+            kernel32.LocalFree(sid)
     except Exception:  # noqa: BLE001
         pass
 
