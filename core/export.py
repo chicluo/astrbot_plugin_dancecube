@@ -12,6 +12,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .client import _time_key
+from .catalog import auto_widths, fit_width
 from .safe import safe_cell
 
 DEFAULT_EXPORT_DIR = ""
@@ -32,14 +33,6 @@ def safe_filename(name):
     """去掉 Windows 文件名非法字符。"""
     name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(name or "")).strip(" .")
     return name or "unknown"
-
-
-def _disp_width(value):
-    """显示宽度：中日韩等宽字符按 2 计。"""
-    w = 0
-    for ch in str(value):
-        w += 2 if ord(ch) > 0x2E7F else 1
-    return w
 
 
 def _sort_scores(scores):
@@ -135,16 +128,10 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all"):
     for cell in ws[acc_col][1:]:
         cell.number_format = '0.00"%"'
 
-    # 自适应列宽：表头预留筛选下拉箭头的空间，数据留少量内边距
-    widths = []
-    for col_idx, header in enumerate(HEADERS, 1):
-        w_data = 0
-        for cell in ws[get_column_letter(col_idx)][1:]:
-            w_data = max(w_data, _disp_width(cell.value if cell.value is not None else ""))
-        w_head = _disp_width(header) + 5
-        widths.append(min(max(w_head, w_data + 3), 60))
-    for col_idx, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    # 自适应列宽：表头 +2、数据 +2（原来是 +5/+3，序号列白得比字还宽）。
+    # 序号写的是 =SUBTOTAL(...) 公式，fit_width 会把公式按 0 算，
+    # 所以这里给序号列一个下限，别让它窄到看不出是第几行。
+    auto_widths(ws, HEADERS, floors={"序号": max(6, len(str(len(rows))) + 4)})
 
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions

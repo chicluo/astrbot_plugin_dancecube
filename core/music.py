@@ -249,6 +249,8 @@ def _norm_official(song):
         "price": None,
         "like": None,
         "ownerId": None,
+        # 官谱没有谱师字段：GetValidMusicList 不给，排行榜的 UserName 是
+        # 该难度**榜一玩家**（每次有人 AP 就会变），不是谱师，不能拿来充数
         "ownerName": "",
         "tags": [],
         # 曲风：1 国语 / 3 韩文 / 4 欧美 / 6 其他
@@ -328,9 +330,24 @@ class MusicLib:
         self._user = None
         self._duration = None
         self._size = None
+        # 官谱补充表（段位考试谱、个别机台独占曲），懒加载
+        self._extra = None
+        # 上次扫成绩的指纹（条数 + 最新时间）：一样就不再重扫，
+        # 避免用户反复查分时每次都在后台遍历几千条
+        self._learned_sig = None
         self.last_busy = False
         # 最近一次曲库刷新失败的原因；success 时清空（定时任务日志用）
         self.last_error = ""
+        # 最近一次官谱成功用的是哪条路：排行榜（无 token）还是账号并集（要 token）
+        self.last_official_source = ""
+        # 排行榜不提供物量，从旧缓存补回了多少条（0 说明缓存是空的或是首次）
+        self.last_combo_filled = 0
+        # 旧缓存也补不上、额外拉个人视角补回来的物量条数
+        self.last_combo_from_union = 0
+        # 旧缓存里有、这次数据源没拿到的曲目数（保留下来，不让条数缩水）
+        self.last_kept_extra = 0
+        # 排行榜翻了多少页，出问题时便于判断是接口变了还是网络断了
+        self.last_ranking_pages = 0
         # 最近一次曲库加载失败的原因（查询路径用；和刷新失败分开记，别互相覆盖）
         self.last_load_error = ""
         self._load_errors = {}  # where → 最近一次原因，用来去重
@@ -608,9 +625,133 @@ class MusicLib:
         self.last_union_accounts = ok
         return list(merged.values())
 
+    def _fetch_official_ranking(self):
+        """翻页拉排行榜拿全量官谱（**不需要 token**）。
+
+        `GetValidMusicList` 是按账号授权返回的，单账号只有 940~1042 首，
+        要凑全量就得让部署者配多个账号。排行榜这条路完全绕开登录态：
+
+        - 实测 ``musicIndex=0`` 翻到第 53 页为空，去重后正好 1040 首，
+          和我们并集出来的官谱表 100% 吻合，零重复
+        - 每条带 ``Name`` / ``MusicDataItemList``（定数、难度档）
+        - 但**没有** ``MusicCombo``（物量）和 ``MusicCategoryNew``（曲风），
+          这两样得靠旧缓存补，见 ``_merge_official_extra``
+
+        接口还会返回 ``Cover``（封面直链），但**我们不用**，所以不往下传——
+        存了只会让 1MB 的缓存文件白胖一圈。
+
+        代价是 53 个请求、约 65 秒，所以只给定时刷新和 ``/立即推送 全量`` 用；
+        首次没有缓存时仍然走快的 ``GetValidMusicList``，不然第一次搜索要干等一分钟。
+        """
+        base = "/Dance/api/User/GetMusicRankingNew"
+        merged = {}
+        page = 1
+        while page <= 80:                      # 正常 53 页，留余量防死循环
+            # **不能带 Authorization**：带上就退回账号视角了——实测同一个
+            # 接口带 token 只有 940 首（47 页），裸请求才是全量 1040 首（53 页）。
+            # 这条链路的价值就在于完全不依赖登录态，别再用 self._fetch。
+            url = BASE + base + "?" + urllib.parse.urlencode(
+                {"musicIndex": 0, "page": page, "pagesize": 50})
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with net.urlopen(req, timeout=40) as r:
+                d = net.read_json_body(r)
+            items = (d or {}).get("List") or []
+            if not items:
+                break
+            for x in items:
+                mid = str(x.get("MusicID") or "")
+                if not mid or mid in merged:
+                    continue
+                levels = []
+                for it in x.get("MusicDataItemList") or []:
+                    # 只取定数。接口里的 UserName 是**该难度榜一玩家**，
+                    # 每有人 AP 就会变，不是谱师，所以一个字段都不留。
+                    levels.append({
+                        # 排行榜用 MusicLev / MusicLevOld，我们的标准格式用
+                        # MusicLevNew / MusicLev；MusicLevel 是定数，两边一致
+                        "MusicLev": it.get("MusicLevOld"),
+                        "MusicLevNew": it.get("MusicLev"),
+                        "MusicLevel": it.get("MusicLevel"),
+                        # 物量排行榜不给，留空由旧缓存补
+                        "MusicCombo": 0,
+                    })
+                merged[mid] = {
+                    # 只留真正会被读取的：曲名 + 定数。封面、榜一玩家
+                    # （接口里的 UserName）、Accredit 全部丢掉——它们只在
+                    # 传输层出现，不进缓存。
+                    "MusicID": x.get("MusicID"),
+                    "Name": x.get("Name"),
+                    "MusicItemList": levels,
+                }
+            page += 1
+            time.sleep(0.15)                   # 53 页别打太急
+        self.last_ranking_pages = page - 1
+        return list(merged.values())
+
+    def _merge_official_extra(self, fresh):
+        """把旧缓存和新数据双向补齐，返回 (合并结果, 补回物量条数)。
+
+        两条数据源各缺一块，谁覆盖谁都会掉数据：
+        - 排行榜：全量 1040 首 + 封面，但**没有**物量和曲风
+        - 账号并集：只有该账号能看到的 940 首，**没有**封面
+
+        所以不能简单地「新的覆盖旧的」：那样定时任务刷完 1040 首，用户发一次
+        `/立即推送` 就会被打回 940 首。
+
+        做法：同 ID 以新数据为准，缺的字段从旧缓存补；旧缓存里有、新数据
+        没拿到的曲子也保留——它们仍是有效曲目，只是这条数据源看不到。
+        """
+        try:
+            with open(self._official_path(), encoding="utf-8") as f:
+                old = {str(x.get("MusicID") or ""): x for x in json.load(f)}
+        except (OSError, ValueError):
+            return fresh, 0
+        filled = 0
+        seen = set()
+        for song in fresh:
+            mid = str(song.get("MusicID") or "")
+            seen.add(mid)
+            prev = old.get(mid)
+            if prev is None:
+                continue
+            # 曲风：两条路只有并集那条带
+            if song.get("MusicCategoryNew") is None and prev.get("MusicCategoryNew") is not None:
+                song["MusicCategoryNew"] = prev.get("MusicCategoryNew")
+            prev_combo = {}
+            for it in prev.get("MusicItemList") or []:
+                key = (it.get("MusicLevNew"), it.get("MusicLevel"))
+                if it.get("MusicCombo"):
+                    prev_combo[key] = it["MusicCombo"]
+            for it in song.get("MusicItemList") or []:
+                key = (it.get("MusicLevNew"), it.get("MusicLevel"))
+                if not it.get("MusicCombo") and prev_combo.get(key):
+                    it["MusicCombo"] = prev_combo[key]
+                    filled += 1
+                # 旧缓存里新数据没拿到的曲子：保留，别因为换了数据源就把它们删掉
+        kept = 0
+        for mid, prev in old.items():
+            if mid and mid not in seen:
+                fresh.append(prev)
+                kept += 1
+        self.last_kept_extra = kept
+        return fresh, filled
+
     # ---------------------------------------------------------- 官谱
     def _official_path(self):
         return str(self.cache_path)
+
+    def _extra_path(self):
+        """官谱补充表：主曲库拿不到、但实际存在的谱面。
+
+        两类来源：
+        - 玩家成绩里有、曲库里查不到的官谱（典型是 **段位考试谱**，
+          `GetValidMusicList` 和排行榜都不返回它们，只能从成绩反推）
+        - 指定账号的机台解锁、但主曲库没收录的曲子（如 China-O / China-X，
+          `Accredit=5`，只有个别账号能看到）
+
+        存成一个独立小文件，不动主曲库，免得每次全量刷新把它冲掉。
+        """
+        return str(self.cache_path).replace(".json", "_extra.json")
 
     def _user_path(self):
         return str(self.cache_path).replace(".json", "_user.json")
@@ -622,32 +763,430 @@ class MusicLib:
     def user_path(self):
         return self._user_path()
 
+    def load_extra(self):
+        """读补充表：{MusicID: {"name": 曲名, "levels": [{level, levNew}], "from": 来源}}。"""
+        if self._extra is not None:
+            return self._extra
+        try:
+            with open(self._extra_path(), encoding="utf-8") as f:
+                raw = json.load(f)
+            self._extra = {str(k): v for k, v in (raw or {}).items()
+                           if isinstance(v, dict) and v.get("name")}
+        except (OSError, ValueError):
+            self._extra = {}
+        return self._extra
+
+    def _save_extra(self):
+        return _atomic_json(self._extra_path(), self._extra or {})
+
+    def _primary_ids(self):
+        """主曲库的 MusicID 集合（**不含补充表**）。
+
+        判断「这条要不要补」必须拿主曲库比：`load_official()` 返回的是
+        合并过补充表的结果，用它比的话，已经在补充表里的条目会被当成
+        「已知」跳过，导致账号视角更全的难度数据补不进来。
+        """
+        if self._official is None:
+            try:
+                self.load_official()
+            except Exception:  # noqa: BLE001
+                return set()
+        return {str(x.get("musicId")) for x in (self._official or [])}
+
+    def learn_from_scores(self, scores):
+        """扫一遍玩家成绩，把「官谱但曲库没有」的谱面登记进补充表。
+
+        **只认 ownerType==1**：自制谱本来就不在官谱曲库里，登记进来没意义。
+        定数取成绩里记录的 MusicRank，曲名取接口给的 Name。
+
+        段位考试谱就是这么进来的——它在任何曲库接口里都不存在，
+        但玩家打过就会出现在成绩里，顺带把定数和曲名带出来。
+
+        物量也能反推，而且**任何成绩都能用**，不限于 AP/FC：
+
+            物量 = round(分数 ÷ ACC)
+
+        实测 10 首已知物量的谱面，`分数/ACC` 与真实物量比值全部精确等于
+        1.000；段位曲里同一首打两次推出的值也一致。原理是每个音符分值固定，
+        总分与物量成正比、再乘准确率，所以除一下就把物量还原出来了。
+
+        兜底：万一 score/ACC 缺失，评级是 AP/FC 时 combo 也等于物量。
+
+        **重复调用会直接跳过**：用「成绩条数 + 最新游玩时间」做指纹，
+        用户反复查分时只要没有新成绩，这里一个循环都不跑。
+        段位曲是历史数据，成绩不变就不可能有新的缺失谱面。
+
+        后台线程调用，返回这次新登记了多少条。
+        """
+        scores = scores or []
+        # 指纹：条数 + 最新时间。两者都没变就说明没有新成绩，
+        # 没必要再遍历两千条。段位曲不会凭空出现，成绩不变就无需重扫。
+        try:
+            latest = max((str(s.get("time") or "")) for s in scores) if scores else ""
+        except ValueError:
+            latest = ""
+        sig = (len(scores), latest)
+        if sig == self._learned_sig:
+            return 0
+        known = self._primary_ids()
+        extra = self.load_extra()
+        added = 0
+        updated = False
+        for s in scores or []:
+            if int(s.get("ownerType") or 0) != 1:
+                continue
+            mid = str(s.get("musicId") or "")
+            name = (s.get("name") or "").strip()
+            if not mid or not name or mid in known:
+                continue
+            lv = int(s.get("level") or 0)
+            if lv <= 0 or lv == 20:
+                continue
+            ent = extra.get(mid)
+            if ent is None:
+                ent = {"name": name, "levels": [], "from": "成绩反推"}
+                extra[mid] = ent
+                added += 1
+            if name and not ent.get("name"):
+                ent["name"] = name
+            # 物量 = 分数 / ACC（任何成绩都成立）；取不到再用 AP/FC 的连击数兜底
+            combo = 0
+            try:
+                score = float(s.get("score") or 0)
+                acc = float(s.get("acc") or 0)
+            except (TypeError, ValueError):
+                score = acc = 0.0
+            if score > 0 and acc > 0:
+                combo = int(round(score / acc))
+            if combo <= 0 and (s.get("grade") or "") in ("AP", "FC"):
+                combo = int(s.get("combo") or 0)
+            lvls = ent.setdefault("levels", [])
+            # 成绩里带着 levelType(MusicLevNew) 和 diff(MusicLevOld)，
+            # 直接存下来，展示时才能分出 [初]/[中]/[高]/[秀]/[S+]。
+            # 早先这里只存定数、levOld 一律填 -1，结果整批被当成秀谱。
+            try:
+                lev_new = int(s.get("levelType") or 0)
+            except (TypeError, ValueError):
+                lev_new = 0
+            try:
+                lev_old = int(s.get("diff"))
+            except (TypeError, ValueError):
+                lev_old = -1
+            cur = next((x for x in lvls if int(x.get("level") or 0) == lv), None)
+            if cur is None:
+                lvls.append({"level": lv, "levNew": lev_new,
+                             "levOld": lev_old, "combo": combo})
+            else:
+                updated = True
+                if combo > int(cur.get("combo") or 0):
+                    cur["combo"] = combo
+                if not cur.get("levNew") and lev_new:
+                    cur["levNew"] = lev_new
+                if cur.get("levOld", -1) < 0 and lev_old >= 0:
+                    cur["levOld"] = lev_old
+        # 扫描成功才更新指纹：中途异常的话下次还要重来
+        self._learned_sig = sig
+        # added 为 0 时也可能更新了已有条目的物量/难度，同样要落盘
+        if added or updated:
+            self._extra = extra
+            self._save_extra()
+        return added
+
+    def learn_from_view(self, songs):
+        """把「某个账号能看到、主曲库没有」的曲子登记进补充表。
+
+        China-O / China-X 这类 `Accredit=5` 的曲子只有个别机台解锁，
+        主曲库（排行榜/并集）都不含，但它们是真存在的官谱，
+        难度、定数和**物量**都能从这个账号的 `GetValidMusicList` 里完整拿到。
+
+        返回新登记条数。
+        """
+        known = self._primary_ids()
+        extra = self.load_extra()
+        added = 0
+        updated = False
+        for song in songs or []:
+            mid = str(song.get("MusicID") or "")
+            name = (song.get("Name") or "").strip()
+            if not mid or not name or mid in known:
+                continue
+            levels = []
+            for it in song.get("MusicItemList") or []:
+                try:
+                    lv = int(it.get("MusicLevel") or 0)
+                    lev_new = int(it.get("MusicLevNew") or 0)
+                    lev_old = int(it.get("MusicLev"))
+                    combo = int(it.get("MusicCombo") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if lv <= 0:
+                    continue
+                # MusicLevNew 为 -1 的是占位条目，跳过
+                if lev_new <= 0:
+                    continue
+                levels.append({"level": lv, "levNew": lev_new,
+                               "levOld": lev_old, "combo": combo})
+            if not levels:
+                continue
+            old = extra.get(mid)
+            if old is None:
+                added += 1
+            else:
+                # 已有条目：账号视角的信息比成绩反推全（含 show+ 三档），
+                # 覆盖就算更新，必须落盘，否则下次启动又回到旧的残缺数据
+                updated = True
+                if not all(it.get("combo") for it in levels):
+                    # 新拿到的缺物量，用旧的补
+                    prev = {(int(x.get("level") or 0), int(x.get("levNew") or 0)): x
+                            for x in (old.get("levels") or [])}
+                    for it in levels:
+                        if not it.get("combo"):
+                            p = prev.get((it["level"], it["levNew"]))
+                            if p:
+                                it["combo"] = p.get("combo") or 0
+            extra[mid] = {"name": name, "levels": levels, "from": "账号视角"}
+        # added=0 时也可能是升级了已有条目（4 档 → 6 档），同样要保存
+        if added or updated:
+            self._extra = extra
+            self._save_extra()
+        return added
+
+    def learn_from_view_uid(self, uid):
+        """按账号 ID 拉一次它的曲库视角，把主曲库没有的曲子登记进补充表。
+
+        只从**部署者点名的**账号拉：扫码登录的用户不该被拿去补公共曲库。
+        返回新登记条数；账号没登录或不是曲库账号时返回 0。
+        """
+        uid = str(uid or "").strip()
+        if not uid:
+            return 0
+        if self.library_uids and uid not in self.library_uids:
+            # 没在 library_uids 里就不碰，避免误用普通用户的凭证
+            self.last_error = "补充账号 %s 不在 library_uids 里" % uid
+            return 0
+        tok = None
+        for entry_uid, entry_tok, _exp in _load_token_entries(self.plugin_data_dir):
+            if entry_uid == uid:
+                tok = entry_tok
+                break
+        if not tok:
+            self.last_error = "补充账号 %s 未登录或凭证已过期" % uid
+            return 0
+        data = _api("/Dance/MusicData/GetValidMusicList", tok)
+        if not isinstance(data, list) or len(data) < 500:
+            self.last_error = "补充账号 %s 的曲库返回异常" % uid
+            return 0
+        return self.learn_from_view(data)
+
+    def _merge_extra_into(self, records):
+        """把补充表并进查询结果（只读，不改缓存文件）。
+
+        **主曲库和补充表不是优先级竞争，是互补关系**：
+
+        - 排行榜提供全量目录（曲名、定数、难度档），但没有物量和曲风
+        - 个人视角（GetValidMusicList）有物量和曲风，但只有该账号能看到的那些
+        - 两者都覆盖不到的——段位考试谱、已下架曲、机台独占曲——才进补充表
+
+        所以这里只做两件事：补充表里有、主曲库没有的曲子追加进来；主曲库
+        某条缺物量时用补充表补一下（极少见，主要给新歌兜底）。其余字段
+        一律以主曲库为准，不覆盖。
+
+        补字段时对单条做拷贝，不污染 `self._official` 内存缓存。
+        """
+        extra = self.load_extra()
+        if not extra:
+            return records
+        pos = {str(r.get("musicId")): i for i, r in enumerate(records)}
+        for mid, ent in extra.items():
+            i = pos.get(mid)
+            if i is not None:
+                # 主曲库已有：只在缺物量时借补充表的值，其余不动
+                cur = records[i]
+                lv_by_key = {(it.get("level"), it.get("levNew")): it
+                             for it in (ent.get("levels") or [])}
+                new_levels = None
+                for lv in cur.get("levels") or []:
+                    if lv.get("combo"):
+                        continue
+                    e = lv_by_key.get((lv.get("level"), lv.get("levNew")))
+                    if not (e and e.get("combo")):
+                        continue
+                    if new_levels is None:
+                        new_levels = list(cur.get("levels") or [])
+                    k = new_levels.index(lv)
+                    filled = dict(lv)
+                    filled["combo"] = e["combo"]
+                    new_levels[k] = filled
+                if new_levels is not None:
+                    patched = dict(cur)
+                    patched["levels"] = new_levels
+                    records[i] = patched
+                continue
+            records.append({
+                "source": "official",
+                "name": ent.get("name") or "?",
+                "musicId": int(mid) if mid.isdigit() else mid,
+                "levels": _norm_levels([
+                    {"MusicLevel": it.get("level"),
+                     "MusicLevNew": it.get("levNew") or 0,
+                     # levOld 决定显示 [初]/[中]/[高]（0/1/2）还是 [秀]（-1）；
+                     # 早先这里一律填 -1，导致补充谱面全被当成秀谱
+                     "MusicLev": it.get("levOld", -1),
+                     # 物量：账号视角拿到的有完整值；段位曲用 分数/ACC 反推
+                     "MusicCombo": it.get("combo") or 0}
+                    for it in (ent.get("levels") or [])
+                ]),
+                "price": None,
+                "like": None,
+                "ownerId": None,
+                "ownerName": "",
+                "tags": ["补充谱面"] if ent.get("from") == "成绩反推" else ["补充曲目"],
+                "categoryNew": None,
+            })
+
+    def prune_extra(self):
+        """清理补充表：主曲库已经收录、且字段齐全的条目删掉。
+
+        补充表是兜底，不是第二份曲库。某首曲子后来重新上架、排行榜收进去了，
+        留在补充表里就是纯冗余——查询时白跑一轮比对，还容易让人误以为
+        它仍然是「缺失曲目」。
+
+        保留两种情况：
+        - 主曲库没有这首（仍靠补充表提供）
+        - 主曲库有、但某个谱面缺物量（留着补字段）
+
+        返回删除条数。调用点在官谱刷新成功之后。
+        """
+        extra = self.load_extra()
+        if not extra:
+            return 0
+        primary = {str(x.get("MusicID") or ""): x for x in (self._official or [])}
+        if not primary:
+            return 0
+        removed = 0
+        for mid in list(extra):
+            cur = primary.get(mid)
+            if cur is None:
+                continue
+            levels = cur.get("MusicItemList") or []
+            if not levels:
+                continue
+            # 主曲库还有谱面缺物量 → 留着，查询时会用它补
+            if any(not it.get("MusicCombo") for it in levels
+                   if int(it.get("MusicLevel") or 0) > 0):
+                continue
+            del extra[mid]
+            removed += 1
+        if removed:
+            self._extra = extra
+            self._save_extra()
+        return removed
+        return records
+
     def load_official(self):
         """有缓存就直接用，不管多旧——过期数据交给定时任务刷新。
 
         这样长时间没查曲目后第一次搜索也不会卡在接口请求上。
+        返回时把补充表里曲库没有的曲目（段位考试谱、个别机台独占曲）并进来，
+        补的是查询口径，不改缓存文件本身：所以每次都返回 `_official` 的副本，
+        不然合并结果会越堆越多。
         """
-        if self._official is not None:
-            return self._official
-        path = self._official_path()
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    self._official = [_norm_official(x) for x in json.load(f)]
-                return self._official
-            except (OSError, ValueError):
-                pass
-        if not self.refresh_official():
-            raise RuntimeError("官谱接口返回异常")
-        return self._official
+        if self._official is None:
+            path = self._official_path()
+            loaded = None
+            if os.path.exists(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        loaded = [_norm_official(x) for x in json.load(f)]
+                except (OSError, ValueError):
+                    loaded = None
+            if loaded is None:
+                if not self.refresh_official(fast=True):
+                    raise RuntimeError("官谱接口返回异常")
+                loaded = self._official or []
+            self._official = loaded
+        return self._merge_extra_into(list(self._official))
 
-    def refresh_official(self):
-        """强制重拉官谱并写盘，成功返回 True（定时任务用）。"""
+    def _count_combo_gaps(self, songs):
+        """数一下还有多少个谱面缺物量（定数 > 0 才算真实谱面）。"""
+        n = 0
+        for song in songs or []:
+            for it in song.get("MusicItemList") or []:
+                if int(it.get("MusicLevel") or 0) > 0 and not it.get("MusicCombo"):
+                    n += 1
+        return n
+
+    def _fill_combo_from_union(self, songs):
+        """用账号并集补物量（排行榜不返回 MusicCombo，个人视角才返回）。
+
+        为什么必须单独补：排行榜翻页拿到的 1040 首里**一个物量都没有**，
+        全靠 `_merge_official_extra` 从旧缓存捞。但旧缓存也是排行榜刷的话
+        就是空的——新歌第一次上榜时必然缺口，光靠历史缓存补不上。
+
+        只在真有缺口时才拉并集（需要 token、约 2 秒），没缺口一次请求都不发。
+        返回补到的物量条数。
+        """
+        need = self._count_combo_gaps(songs)
+        if not need:
+            return 0
+        try:
+            union = self._fetch_official_union()
+        except Exception as e:  # noqa: BLE001
+            self.last_error = "补物量时拉账号并集失败：%s" % e
+            self.logger.debug("[dancecube] 补物量失败：%s", e)
+            return 0
+        table = {}
+        for song in union or []:
+            mid = str(song.get("MusicID") or "")
+            for it in song.get("MusicItemList") or []:
+                combo = int(it.get("MusicCombo") or 0)
+                if not mid or combo <= 0:
+                    continue
+                table[(mid, it.get("MusicLevNew"), it.get("MusicLevel"))] = combo
+        if not table:
+            return 0
+        filled = 0
+        for song in songs:
+            mid = str(song.get("MusicID") or "")
+            for it in song.get("MusicItemList") or []:
+                if it.get("MusicCombo") or int(it.get("MusicLevel") or 0) <= 0:
+                    continue
+                c = table.get((mid, it.get("MusicLevNew"), it.get("MusicLevel")))
+                if c:
+                    it["MusicCombo"] = c
+                    filled += 1
+        self.last_combo_from_union = filled
+        return filled
+
+    def refresh_official(self, fast=False):
+        """强制重拉官谱并写盘，成功返回 True（定时任务用）。
+
+        两条数据源，按场景分工：
+
+        - ``fast=True``：走 ``GetValidMusicList`` 并集（约 2 秒），**但要 token**。
+          首次没有缓存时用它，避免第一次搜索干等一分钟。
+        - 默认：走排行榜翻页（53 页约 65 秒），**不需要 token**，全量 1040 首
+          且带封面。拿不到物量和曲风，从旧缓存补；补不到的（新歌）
+          就空着，等下次 ``fast`` 或另一路自然补上。
+
+        排行榜失败时自动退回 ``GetValidMusicList``，两个都挂才算失败。
+        """
         if not _OFFICIAL_LOCK.acquire(blocking=False):
             self.last_error = "上一次官谱刷新还没结束"
             return False  # 已有线程在拉
+        songs = None
+        source = ""
         try:
-            songs = self._fetch_official_union()
+            if not fast:
+                try:
+                    songs = self._fetch_official_ranking()
+                    source = "排行榜"
+                except Exception as e:  # noqa: BLE001
+                    self.last_error = "排行榜拉取失败，回退账号并集：%s" % e
+                    songs = None
+            if not songs:
+                songs = self._fetch_official_union()
+                source = "账号并集"
         except Exception as e:  # noqa: BLE001
             self.last_error = "官谱拉取异常：%s" % e
             return False
@@ -657,11 +1196,22 @@ class MusicLib:
             got = len(songs) if isinstance(songs, list) else "非列表"
             self.last_error = "官谱数据残缺（%s 条），不覆盖缓存" % got
             return False  # 接口异常返回残缺数据时不要覆盖好缓存
+        # 合并：排行榜和个人视角是互补的（一个给目录、一个给物量/曲风），
+        # 谁都不能直接把对方的数据抹掉
+        songs, filled = self._merge_official_extra(songs)
+        self.last_combo_filled = filled
+        # 合并完还有缺口说明旧缓存里也没有（新歌首次上榜），
+        # 这时才去拉个人视角补——排行榜天生不带 MusicCombo
+        if self._count_combo_gaps(songs):
+            self._fill_combo_from_union(songs)
         # 曲库视角按账号授权走，条数会跳（实测 940 / 1040 / 1042）。
-        # 现在改成拉所有账号的并集，条数只会稳步增长，不再出现「换账号就暴涨」。
+        # 并集那条路条数只会稳步增长；排行榜那条是固定全量。
         self._official = [_norm_official(x) for x in songs]
+        # 补充表是兜底：主曲库已经收进去的条目就没必要留着
+        self.prune_extra()
         # 写盘失败不影响本次结果（内存已是新数据），但得留痕，否则重启回旧数据没法解释
         self.last_error = "" if _atomic_json(self._official_path(), songs) else "官谱缓存写入失败"
+        self.last_official_source = source
         return True
 
     def busy(self):
@@ -922,7 +1472,8 @@ class MusicLib:
                 lines.append("  时长：<无法获取>")
         owner_id = record.get("ownerId")
         owner_name = record.get("ownerName")
-        if owner_id or owner_name:
+        is_official = record.get("source") == "official"
+        if not is_official and (owner_id or owner_name):
             lines.append("  作者：【%s】%s" % (owner_id or "-", owner_name or ""))
         tags = record.get("tags") or []
         if tags:

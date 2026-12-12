@@ -7,7 +7,7 @@
 **查分、曲库、成绩导出，一条指令搞定，还能推算战力。**
 
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-1f6feb)](https://polyformproject.org/licenses/noncommercial/1.0.0)
-[![Version](https://img.shields.io/badge/version-1.1.8-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
+[![Version](https://img.shields.io/badge/version-1.1.9-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.9.2-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/QQ-aiocqhttp%20%7C%20qq__official-4f9cf9)]()
 [![AstrBot Market](https://img.shields.io/badge/AstrBot-%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA-6f42c1)](https://cloud.astrbot.app/plugin/chicluo/astrbot_plugin_dancecube)
@@ -108,11 +108,11 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 ## 开发花销
 
-只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-09）：
+只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-13）：
 
-- 5,691 次请求
-- Token 合计约 **20.16 亿**（自费 13.64 亿 ／ 免费线路 6.53 亿）
-- 约 **¥49.05**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 6,157 次请求
+- Token 合计约 **22.41 亿**（自费 14.07 亿 ／ 免费线路 8.34 亿）
+- 约 **¥49.15**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
 - 口径：先用 `tool/call` 里出现的项目路径判断每一轮属于哪个项目，再按 `model/selection` 挑出自费线路计费；modelscope、trae 等免费线路的 token 不折算成钱
 
 ## 许可证
@@ -130,6 +130,7 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 ## 免责声明
 
 - 本插件为**第三方非官方工具**，与舞立方游戏及其运营方无任何关联，未获得官方授权或认可。
+- 本插件为**独立作品**，仅通过 AstrBot 公开 API 交互，**不包含 AstrBot 源代码**；AstrBot 本体遵循 AGPLv3，与本插件许可相互独立。
 - 本项目**仅允许非商业用途**，具体范围见上文「许可证」；通过本插件生成的图片、表格等输出内容同样不得用于商业用途。
 - 数据来自游戏官方接口或公开 WIKI，接口可能随时变更，不保证可用性；插件内置的曲库快照、曲目信息等数据版权归原权利人所有，仅作本地缓存与学习研究使用，不代表授权。
 - 使用本插件产生的一切后果由使用者自行承担。

@@ -68,6 +68,42 @@ def mmss(seconds):
     return "%d:%02d" % (s // 60, s % 60)
 
 
+def fit_width(value):
+    """单元格内容按显示宽度算列宽依据。
+
+    公式（``=SUBTOTAL(...)``）不能按字面量算——那串文本有 20 多字符，
+    但 Excel 里实际显示的是 1、2、3 这种短数字，按字面算会把序号列
+    撑成最宽的一列。公式一律按「很短」处理，真实宽度由调用方给个下限。
+    """
+    if value is None:
+        return 0
+    s = str(value)
+    if s.startswith("="):
+        return 0
+    return _disp_width(s)
+
+
+def auto_widths(ws, headers, extra_head=2, extra_data=2, cap=60, floors=None):
+    """自适应列宽。
+
+    原来表头固定 +5、数据 +3，对「序号」这种两字表头来说多出来的空白
+    比字还宽；公式又被当成长文本算，序号列直接被撑到 20+。
+    现在：表头 +2，数据 +2，公式不计宽度，另可传 floors 给某些列设下限。
+    """
+    widths = []
+    for col_idx, header in enumerate(headers, 1):
+        w_data = 0
+        for cell in ws[get_column_letter(col_idx)][1:]:
+            w_data = max(w_data, fit_width(cell.value))
+        w = max(_disp_width(header) + extra_head, w_data + extra_data)
+        if floors and header in floors:
+            w = max(w, floors[header])
+        widths.append(min(w, cap))
+    for col_idx, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    return widths
+
+
 def _finish(ws, headers, path):
     """统一样式：表头、数字右对齐、自适应列宽、冻结首行、筛选。"""
     for cell in ws[1]:
@@ -80,14 +116,7 @@ def _finish(ws, headers, path):
         for cell in ws[letter][1:]:
             cell.alignment = align
 
-    widths = []
-    for col_idx, header in enumerate(headers, 1):
-        w_data = 0
-        for cell in ws[get_column_letter(col_idx)][1:]:
-            w_data = max(w_data, _disp_width(cell.value if cell.value is not None else ""))
-        widths.append(min(max(_disp_width(header) + 5, w_data + 3), 60))
-    for col_idx, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    auto_widths(ws, headers)
 
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions

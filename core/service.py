@@ -750,6 +750,98 @@ class DanceCubeService:
         except Exception as e:  # noqa: BLE001
             self.logger.warning("[dancecube] R12 建池失败（uid=%s）：%s",
                                 uid, safe_error(e))
+        self._learn_extra_bg(player)
+
+    def _spawn_learn(self, player):
+        """把补充表登记丢到后台跑，出错只记 debug。
+
+        `player.scores()` 有内存缓存，导出后调这里不会重复请求网络；
+        成绩指纹没变时 `learn_from_scores` 会立刻返回。
+        """
+        try:
+            task = asyncio.create_task(
+                asyncio.to_thread(self._learn_extra_bg, player))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except Exception as e:  # noqa: BLE001
+            self.logger.debug("[dancecube] 补充表任务启动失败：%s", safe_error(e))
+
+    def _learn_extra_bg(self, player):
+        """后台：从玩家成绩里捞出「官谱但曲库查不到」的谱面，存进补充表。
+
+        段位考试谱（`S4段位801` 这种）在 `GetValidMusicList` 和排行榜里
+        **都不存在**，只有玩家打过才会出现在成绩里。这里顺带把曲名和定数
+        记下来，之后搜索/导出就能显示，而不是一片空白。
+
+        全程在后台线程跑，失败只记 debug——补不上顶多搜不到，不影响查分。
+        """
+        uid = str(player.uid)
+        try:
+            scores = player.scores() or []
+            added = self._music_lib().learn_from_scores(scores)
+            if added:
+                self.logger.info(
+                    "[dancecube] 补充表新增 %d 个缺失官谱谱面（来自 uid=%s）",
+                    added, uid)
+        except Exception as e:  # noqa: BLE001
+            self.logger.debug("[dancecube] 补充表登记失败（uid=%s）：%s",
+                              uid, safe_error(e))
+
+    async def _supplement_from_scores(self, lib):
+        """后台：用部署者自己的号扫一遍成绩，把曲库缺失的官谱补进补充表。
+
+        为什么必须单独做这一步：`_learn_extra_bg` 只在「首次建池」和
+        「补空档」时才会跑，池建好之后日常查分走增量、根本不碰全量成绩，
+        段位考试谱就永远补不进来（20412 Old Habits 就是这么漏掉的）。
+
+        走这条路的曲子有两类，都是排行榜拿不到的：
+        - 段位考试谱（S3/S4 段位XX）
+        - 已下架的官谱（老玩家有成绩，但排行榜里已经没了）
+
+        **只扫 library_uids 里的账号**（部署者自己的号），不碰扫码用户。
+        """
+        uids = [str(u).strip() for u in (self._cfg(None).get("library_uids") or [])
+                if str(u).strip()]
+        if not uids:
+            one = str(self._cfg(None).get("supplement_uid") or "").strip()
+            uids = [one] if one else []
+        if not uids:
+            return
+        total = 0
+        for uid in uids[:3]:        # 段位曲就那么几首，扫三个号足够覆盖
+            tok = self.load_token(uid)
+            if not tok:
+                continue
+            try:
+                player = Player(tok)
+                scores = await asyncio.to_thread(player.scores)
+                total += await asyncio.to_thread(lib.learn_from_scores, scores)
+            except Exception as e:  # noqa: BLE001
+                self.logger.debug("[dancecube] 补充表扫 uid=%s 失败：%s",
+                                  uid, safe_error(e))
+        if total:
+            self.logger.info(
+                "[dancecube] 补充表新增 %d 个缺失官谱谱面（扫了 %d 个号）",
+                total, min(len(uids), 3))
+
+    async def _supplement_from_view(self, lib):
+        """后台：用指定账号的曲库视角补主曲库没有的曲子。
+
+        China-O / China-X 这类 `Accredit=5` 的曲子只有个别机台解锁，
+        排行榜和并集都不含它们，但确实是官谱，难度和定数都能从这个账号
+        的 `GetValidMusicList` 完整拿到。
+        """
+        uid = str(self._cfg(None).get("supplement_uid") or "").strip()
+        if not uid:
+            return
+        try:
+            added = await asyncio.to_thread(lib.learn_from_view_uid, uid)
+            if added:
+                self.logger.info("[dancecube] 补充表新增 %d 首独占曲（来自账号 %s）",
+                                 added, uid)
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning("[dancecube] 账号视角补充失败（uid=%s）：%s",
+                                uid, safe_error(e))
 
     def _r12_build(self, player):
         """首次建池：优先离线历史样本，否则按「滚到 r30 起点 → 再滚 r30」。"""
@@ -846,6 +938,16 @@ class DanceCubeService:
         except Exception as e:  # noqa: BLE001
             self.logger.warning("[dancecube] 补空档时拉全量成绩失败：%s", safe_error(e))
             return []
+        # 既然全量成绩已经在这儿了，顺手登记曲库缺失的官谱谱面（段位考试谱）。
+        # 不额外发请求，纯本地比对，几十毫秒。
+        try:
+            added = self._music_lib().learn_from_scores(scores)
+            if added:
+                self.logger.info(
+                    "[dancecube] 补充表新增 %d 个缺失官谱谱面（来自 uid=%s）",
+                    added, player.uid)
+        except Exception as e:  # noqa: BLE001
+            self.logger.debug("[dancecube] 补充表登记失败：%s", safe_error(e))
         out = [
             g for g in scores
             if valid_item(g)
@@ -1098,6 +1200,10 @@ class DanceCubeService:
             yield Text("导出失败：%s" % safe_error(e))
             return
         self.logger.info("成绩导出：%s（角色 %s，%s）%d 条 -> %s", name, role_id, label, n, path)
+        # 导出时全量成绩已在 player 里缓存，这里再取一次不发请求（Player.scores
+        # 有内存缓存），顺手把曲库缺失的官谱记进补充表：段位考试谱、已下架曲
+        # 都只能从成绩里捞。指纹没变时内部会直接跳过。
+        self._spawn_learn(player)
         # 采样要发同步 HTTPS，丢线程池，别堵事件循环
         await asyncio.to_thread(self._snapshot_ratio, player, "export")
         yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
@@ -1224,10 +1330,14 @@ class DanceCubeService:
     async def push_now(self, ctx: RequestContext, arg: str = ""):
         """手动触发一次「刷新曲库 → 推送变更」，只有主控能用。
 
-        只刷官谱（并集，约 2 秒），不碰自制谱：自制谱要翻 6~7 页、每页歇 0.3 秒，
-        全程还持着 `_LOAD_LOCK`，会把这次请求拖成半分多钟、顺带卡住别人的查询。
-        自制谱变更仍交给 07:30-08:00 的定时任务。想连它一起刷就发
-        `/立即推送 全部`。
+        三档刷新强度，按「要不要等」分开：
+
+        - 无参：官谱快路径（账号并集，约 2 秒），自制谱丢后台补刷
+        - `全量`：官谱走排行榜翻页（约 73 秒），带回封面；自制谱仍丢后台
+        - `全部`：官谱快路径 + 自制谱**前台**刷完（约 55 秒）
+
+        `全量` 和 `全部` 管的是两件不同的事，别混。两种官谱刷新都会和旧缓存
+        双向合并，所以**不会**把已有的封面抹掉，条数也不会从 1040 缩回 940。
 
         当前会话的推送内容走 yield（被动回复），不走 notifier：`_emit` 是
         「攒一条文本、等下一条到来才发」，而 notifier 是独立通道、立刻发出，
@@ -1239,12 +1349,21 @@ class DanceCubeService:
             yield Text("只有主控可以手动推送曲库更新。")
             return
         with_user = (arg or "").strip() in ("全部", "all", "含自制谱")
-        yield Text("正在刷新官谱并检查变更…" if not with_user
-                   else "正在刷新官谱与自制谱并检查变更（自制谱较慢，请稍等）…")
+        full = (arg or "").strip() in ("全量", "full", "含封面")
+        if full and not with_user:
+            yield Text("正在全量刷新官谱（排行榜翻页，约 70 秒），请稍等…")
+        else:
+            yield Text("正在刷新官谱并检查变更…" if not with_user
+                       else "正在刷新官谱与自制谱并检查变更（自制谱较慢，请稍等）…")
         lib = self._music_lib()
         try:
             old = await asyncio.to_thread(self._snapshot, lib)
-            ok = await asyncio.to_thread(lib.refresh_official)
+            # 官谱有三档刷新强度，按「要不要等」来选：
+            #   /立即推送        → 快路径（账号并集，2 秒）
+            #   /立即推送 全量   → 排行榜翻页（73 秒），带回封面
+            #   /立即推送 全部   → 快路径官谱 + 前台刷自制谱（55 秒）
+            # 注意「全部」只刷自制谱，不跑排行榜——那是另一件事，别混。
+            ok = await asyncio.to_thread(lib.refresh_official, not full)
             if not ok:
                 yield Text("官谱刷新失败：%s" % (getattr(lib, "last_error", "") or "原因未知"))
                 return
@@ -1270,7 +1389,8 @@ class DanceCubeService:
         else:
             yield Text("推送失败，变更已保留，定时任务稍后会自动重试。")
         if not with_user:
-            # 自制谱慢（翻页 + 限速），丢后台补刷，别让这条指令继续等
+            # 自制谱慢（翻页 + 限速），普通模式和「全量」都丢后台补刷，
+            # 别让这条指令继续等；只有「全部」是前台等它跑完。
             self._refresh_user_bg()
 
     def _refresh_user_bg(self):
@@ -1450,8 +1570,22 @@ class DanceCubeService:
 
         ok = await self._refresh_with_backoff(lib, lib.refresh_official, "官谱")
         if ok:
-            self.logger.info("[dancecube] 官谱已定时刷新（并集自 %d 个账号）",
-                             getattr(lib, "last_union_accounts", 0))
+            # 两个数据源：排行榜（无 token，全量 1040 首 + 封面）和
+            # 账号并集（要 token，只有账号视角能看到的那部分）。日志要能分清，
+            # 否则「今天少了几十首」复盘时看不出走的是哪条。
+            src = getattr(lib, "last_official_source", "") or "未知"
+            if src == "排行榜":
+                self.logger.info(
+                    "[dancecube] 官谱已定时刷新（%s：%d 页全量，补回物量 %d 条）",
+                    src, getattr(lib, "last_ranking_pages", 0),
+                    getattr(lib, "last_combo_filled", 0))
+            else:
+                self.logger.info("[dancecube] 官谱已定时刷新（%s：%d 个账号）",
+                                 src, getattr(lib, "last_union_accounts", 0))
+            # 主曲库刷完再补两路：指定账号的独占曲（China-O/X 这种），
+            # 以及玩家成绩里发现的段位考试谱/下架曲
+            await self._supplement_from_view(lib)
+            await self._supplement_from_scores(lib)
 
         ok = await self._refresh_with_backoff(lib, lib.refresh_user, "自制谱")
         if ok:
