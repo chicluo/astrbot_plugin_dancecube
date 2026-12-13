@@ -25,13 +25,25 @@ EXCLUDED_LEVELS = (0, 20)
 
 
 def valid_item(s):
-    """一条成绩能不能进战力计算：官谱、ACC≥70、定数不是 0/20。"""
+    """一条成绩能不能进战力计算：官谱、ACC≥70、定数不是 0/20、这局打完了。
+
+    「打完了」这一条只有最近游玩（GetLastPlay）能判断——它带判定明细，
+    全量成绩（GetMyRankNew）不带，所以全量数据永远是 ``incomplete`` 缺失，
+    这里按 False 处理，不影响原有口径。
+
+    为什么要排除中途退出：退出时 ACC 只按已打部分算，打到 80% 退出也能
+    有 80%+ 的 ACC，会以「看起来还不错」的姿态混进滚池。实测退出局的
+    Combo% 与 ACC 几乎相等（52.4% / 52.36%），而正常打完的局反差很大
+    （Combo 33% 但 ACC 98.69%）。
+    """
     if int(s.get("ownerType") or 0) != 1:
         return False
     if (s.get("acc") or 0) < MIN_ACC:
         return False
     lv = int(s.get("level") or 0)
     if lv < 1 or lv in EXCLUDED_LEVELS:
+        return False
+    if s.get("incomplete"):
         return False
     return True
 
@@ -237,7 +249,7 @@ class R12Store:
 def b15_for_rating(player, n=15):
     """取「算总战力用」的 B15：先剔除定数 0/20，再取前 n。
 
-    不能先取 best(15) 再在求和时剔除——那样只删不补，761812 这种 B15 里
+    不能先取 best(15) 再在求和时剔除——那样只删不补，B15 里含定数 20 的号
     有 3 首定数 20 的号会少算 3 首（实测预测从 2099 掉到 1867）。
     图上显示的 B15 仍然用 player.best(15)，含定数 20。
     """

@@ -87,7 +87,9 @@ HIDDEN_SONG_IDS = {"3461", "672", "833", "4023", "4024", "4025", "6873", "6874",
 # 曲库视角按账号授权走：不同账号 GetValidMusicList 返回的条数并不一致
 # （实测 940 / 1040 / 1042），差的是「该账号的机台能看到的曲目」。
 # 实测那 100 首差异曲目 94 首至今仍有人在打，所以刷新要做**并集**，不能只取一个账号。
-PREFERRED_LIB_UID = "664422"
+#
+# 早先这里硬编码过一个「主号 ID」来排 token 顺序，那是把部署者的账号写进了
+# 公开代码。现在改成按配置里 library_uids 的顺序排——谁被点名谁优先。
 
 SHOW_TYPE = {101: "基础", 102: "进阶", 103: "专家", 104: "大师", 105: "传奇"}
 CLASSIC_TIER = {0: "初级", 1: "中级", 2: "高级"}
@@ -98,8 +100,8 @@ def _tier_short(tier):
     return {"初级": "初", "中级": "中", "高级": "高"}.get(tier, "")
 
 
-def _load_token_entries(plugin_data_dir):
-    """返回 [(uid, token, expires)]，主号优先、其次按过期时间从新到旧。
+def _load_token_entries(plugin_data_dir, preferred_uids=None):
+    """返回 [(uid, token, expires)]，配置里点名的账号优先，其余按过期时间从新到旧。
 
     顺序很重要：`_fetch` 取第一个成功的 token，谁排前面，拉到的就是谁的曲库视角。
     """
@@ -124,14 +126,22 @@ def _load_token_entries(plugin_data_dir):
     def _by_expiry(group):
         return sorted(group, key=lambda r: r[2], reverse=True)  # 新过期时间的排前面
 
-    preferred = _by_expiry([r for r in rows if r[0] == PREFERRED_LIB_UID])
-    rest = _by_expiry([r for r in rows if r[0] != PREFERRED_LIB_UID])
-    return preferred + rest
+    pref = [str(u).strip() for u in (preferred_uids or []) if str(u).strip()]
+    if not pref:
+        return _by_expiry(rows)
+    # 按配置顺序分组：排前面的账号先被用到
+    ordered = []
+    for uid in pref:
+        ordered.extend(_by_expiry([r for r in rows if r[0] == uid]))
+    used = {r[0] for r in ordered}
+    ordered.extend(_by_expiry([r for r in rows if r[0] not in used]))
+    return ordered
 
 
-def _load_tokens(plugin_data_dir):
-    """返回所有可用 token，主号优先。"""
-    return [tok for _uid, tok, _exp in _load_token_entries(plugin_data_dir)]
+def _load_tokens(plugin_data_dir, preferred_uids=None):
+    """返回所有可用 token，配置里点名的账号优先。"""
+    return [tok for _uid, tok, _exp in
+            _load_token_entries(plugin_data_dir, preferred_uids)]
 
 
 def _find_token(plugin_data_dir):
@@ -564,7 +574,7 @@ class MusicLib:
         max_bytes 只对「响应体天生很大」的接口放宽（自制谱单页 2.5MB），
         其余仍走 net.MAX_API_BYTES。
         """
-        tokens = _load_tokens(self.plugin_data_dir)
+        tokens = _load_tokens(self.plugin_data_dir, self.library_uids)
         if not tokens:
             raise RuntimeError("曲库尚未初始化，请先让任意用户执行 /舞立方登录")
         last_err = None
@@ -587,7 +597,7 @@ class MusicLib:
         自己成绩的，不该在不知情时被拿去刷公共曲库。没配 `library_uids` 时
         只用第一个可用账号（等价于部署者自己的号）。
         """
-        entries = _load_token_entries(self.plugin_data_dir)
+        entries = _load_token_entries(self.plugin_data_dir, self.library_uids)
         if not entries:
             raise RuntimeError("曲库尚未初始化，请先让任意用户执行 /舞立方登录")
 
@@ -746,8 +756,8 @@ class MusicLib:
         两类来源：
         - 玩家成绩里有、曲库里查不到的官谱（典型是 **段位考试谱**，
           `GetValidMusicList` 和排行榜都不返回它们，只能从成绩反推）
-        - 指定账号的机台解锁、但主曲库没收录的曲子（如 China-O / China-X，
-          `Accredit=5`，只有个别账号能看到）
+        - 指定账号的机台解锁、但主曲库没收录的曲子（`Accredit=5` 那类，
+          只有个别账号能看到）
 
         存成一个独立小文件，不动主曲库，免得每次全量刷新把它冲掉。
         """
@@ -892,10 +902,80 @@ class MusicLib:
             self._save_extra()
         return added
 
+    def learn_from_recent(self, recents):
+        """从最近游玩（GetLastPlay）采集曲库缺失的官谱。
+
+        为什么需要这条路：全量成绩（GetMyRankNew）会漏掉「当前可打、
+        但曲库还没收录」的新曲。实测有曲子「最近游玩里有、全量成绩 0 条、
+        排行榜和个人视角也都没有」的情况。
+
+        为什么这条路安全——下架曲不会出现在最近游玩里，玩家已经打不了它。
+        实测某首下架曲最后一次游玩是三个月前，而最近 30 局全是当天的记录，
+        里面根本没有它。
+        所以「最近游玩里有」本身就证明这首当前可打，属于新曲而非下架曲。
+
+        判定官谱的依据：不在主曲库、**也不在自制谱库**。自制谱当前能打就
+        该在自制谱库里，两边都查不到才认为是官谱。
+        （已知局限：某首自制谱刚下架、玩家还能打的过渡期会被误判，概率极低。）
+
+        物量用「分数 ÷ ACC」反推，多次记录取最大值——完整局推得的是真物量，
+        中途退出推得偏小，取最大能自然收敛到正确值。
+
+        返回新登记条数。
+        """
+        known = self._primary_ids()
+        try:
+            custom = {str(x.get("musicId")) for x in self.load_user()}
+        except Exception:  # noqa: BLE001
+            custom = set()
+        extra = self.load_extra()
+        added = 0
+        changed = False
+        for r in recents or []:
+            mid = str(r.get("MusicID") or "")
+            name = (r.get("MusicName") or "").strip()
+            if not mid or not name or mid in known or mid in custom:
+                continue
+            lev_new = int(r.get("MusicLev") or 0)
+            lv = int(r.get("MusicLevel") or 0)
+            # 定数 0 是无效条目、20 是不计入战力的特殊定数，都不是真谱面
+            if lv < 1 or lv == 20 or lev_new <= 0:
+                continue
+            # 物量 = 分数 / ACC（ACC 是 0-100 的百分数）
+            try:
+                score = float(r.get("PlayerScore") or 0)
+                acc = float(r.get("PlayerPercent") or 0) / 100.0
+            except (TypeError, ValueError):
+                score = acc = 0.0
+            combo = int(round(score / acc)) if score > 0 and acc > 0 else 0
+            try:
+                lev_old = int(r.get("MusicLevOld"))
+            except (TypeError, ValueError):
+                lev_old = -1
+            ent = extra.get(mid)
+            if ent is None:
+                ent = {"name": name, "levels": [], "from": "最近游玩"}
+                extra[mid] = ent
+                added += 1
+                changed = True
+            lvls = ent.setdefault("levels", [])
+            cur = next((x for x in lvls if int(x.get("level") or 0) == lv), None)
+            if cur is None:
+                lvls.append({"level": lv, "levNew": lev_new,
+                             "levOld": lev_old, "combo": combo})
+                changed = True
+            elif combo > int(cur.get("combo") or 0):
+                cur["combo"] = combo
+                changed = True
+        if changed:
+            self._extra = extra
+            self._save_extra()
+        return added
+
     def learn_from_view(self, songs):
         """把「某个账号能看到、主曲库没有」的曲子登记进补充表。
 
-        China-O / China-X 这类 `Accredit=5` 的曲子只有个别机台解锁，
+        `Accredit=5` 这类独占曲只有个别机台解锁，
         主曲库（排行榜/并集）都不含，但它们是真存在的官谱，
         难度、定数和**物量**都能从这个账号的 `GetValidMusicList` 里完整拿到。
 
@@ -965,7 +1045,8 @@ class MusicLib:
             self.last_error = "补充账号 %s 不在 library_uids 里" % uid
             return 0
         tok = None
-        for entry_uid, entry_tok, _exp in _load_token_entries(self.plugin_data_dir):
+        for entry_uid, entry_tok, _exp in _load_token_entries(
+                self.plugin_data_dir, self.library_uids):
             if entry_uid == uid:
                 tok = entry_tok
                 break
@@ -976,6 +1057,9 @@ class MusicLib:
         if not isinstance(data, list) or len(data) < 500:
             self.last_error = "补充账号 %s 的曲库返回异常" % uid
             return 0
+        # 成功了就清掉上次的失败原因，否则多号轮询时最后一条错误会一直挂着，
+        # 让人误以为这次也没补上
+        self.last_error = ""
         return self.learn_from_view(data)
 
     def _merge_extra_into(self, records):
@@ -1040,9 +1124,15 @@ class MusicLib:
                 "like": None,
                 "ownerId": None,
                 "ownerName": "",
-                "tags": ["补充谱面"] if ent.get("from") == "成绩反推" else ["补充曲目"],
+                # 两种性质完全不同，标签必须分开：
+                #   补充曲目 —— 从账号视角拿的，**整个曲目**的难度和物量都是真的（6 档全）
+                #   补充谱面 —— 从成绩/最近游玩反推的，**只有打过的那一个难度**，其余难度未知
+                "tags": ["补充曲目"] if ent.get("from") == "账号视角" else ["补充谱面"],
+                # 让上层知道这条记录覆盖了几个难度，方便提示「其余难度未知」
+                "extra_scope": "song" if ent.get("from") == "账号视角" else "chart",
                 "categoryNew": None,
             })
+        return records
 
     def prune_extra(self):
         """清理补充表：主曲库已经收录、且字段齐全的条目删掉。
@@ -1477,7 +1567,11 @@ class MusicLib:
             lines.append("  作者：【%s】%s" % (owner_id or "-", owner_name or ""))
         tags = record.get("tags") or []
         if tags:
-            lines.append("  标签：%s" % " / ".join(tags))
+            label = " / ".join(tags)
+            # 补充谱面只有打过的那个难度，不明说的话容易被当成「这曲只有一档」
+            if record.get("extra_scope") == "chart":
+                label += "（仅记录已游玩难度，其余未知）"
+            lines.append("  标签：%s" % label)
 
         for lv in levels:
             # 定数未填（-1）的谱面按不存在处理，不展示

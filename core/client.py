@@ -266,6 +266,9 @@ class Player:
             raise ValueError("token.json 里没有 userId")
         self.api = Api(tok["access_token"], self.uid)
         self._scores = None
+        # 最近游玩也缓存：一次出图里 recent_songs() / 补充表采集 / R12 补空档
+        # 都会用到它，不缓存就是三次 GetLastPlay
+        self._recent = None
         self._lib_index = None
         self._lib_categories = None
         self._volumes = None
@@ -393,9 +396,17 @@ class Player:
         st, d = self.api.get("/Dance/api/User/GetLvRatioHistory", {"userId": self.uid})
         return d if isinstance(d, list) else []
 
-    def recent(self):
+    def recent(self, force=False):
+        """最近游玩（最多 30 局），带内存缓存。
+
+        同一次出图里会被 `recent_songs()`、补充表采集、R12 补空档各取一次，
+        不缓存就要发三次请求。force=True 强制重拉。
+        """
+        if self._recent is not None and not force:
+            return self._recent
         st, d = self.api.get("/Dance/api/User/GetLastPlay")
-        return d if isinstance(d, list) else []
+        self._recent = d if isinstance(d, list) else []
+        return self._recent
 
     def _category_of(self, music_id):
         """官谱曲风：用曲库 MusicCategoryNew 反查，和「官谱全表」同一套映射。"""
@@ -433,6 +444,17 @@ class Player:
             pct = int(r.get("PlayerPercent", 0))
             acc = pct / 100.0
             miss = int(r.get("PlayerMiss", 0))
+            # 判定明细：长条内部有多个物量点，整条全 miss 只算 1 个 Miss，
+            # 所以判定之和天然 ≤ 物量，差值就是「整条全 miss 的长条个数」。
+            # 用它判断这一局有没有打完。
+            perfect = int(r.get("PlayerPerfect", 0))
+            great = int(r.get("PlayerGreat", 0))
+            good = int(r.get("PlayerGood", 0))
+            judged = perfect + great + good + miss
+            volume = self._volume(mid, lev)
+            # 中途退出：判定和远小于物量。少量长条全 miss 只会差几个点
+            # （实测最多 13/1698），留 90% 这条线足够区分。
+            incomplete = bool(volume > 0 and judged < volume * 0.9)
             old = r.get("MusicLevOld")
             score = int(r.get("PlayerScore", 0))
             rating = compute_rating(lv, acc)
@@ -450,6 +472,13 @@ class Player:
                 "score": score,
                 "combo": int(r.get("ComboCount", 0)),
                 "miss": miss,
+                "perfect": perfect,
+                "great": great,
+                "good": good,
+                "judged": judged,
+                "volume": volume,
+                # True = 这局中途退出，ACC 不可信，别当有效成绩用
+                "incomplete": incomplete,
                 "time": r.get("RecordTime"),
                 "rating": rating,
                 "rating_exact": rating_exact,
