@@ -787,8 +787,13 @@ class DanceCubeService:
             lib = self._music_lib()
             scores = player.scores() or []
             added = lib.learn_from_scores(scores)
-            # recent_songs 内部会复用已缓存的 scores，不额外发请求
-            added += lib.learn_from_recent(player.recent() or [])
+            # recent_songs 内部会复用已缓存的 scores，不额外发请求。
+            # owner_map 用全量成绩的 musicId → ownerType：GetLastPlay 自己不带
+            # OwnerType，但下架的自制谱只要玩家买过、成绩里就还留着这局的
+            # ownerType(2)，靠它把这类曲子挡在补充表外（详见 learn_from_recent）。
+            owner_map = {str(s.get("musicId")): s.get("ownerType")
+                         for s in scores}
+            added += lib.learn_from_recent(player.recent() or [], owner_map)
             if added:
                 self.logger.info(
                     "[dancecube] 补充表新增 %d 个缺失官谱谱面（来自 uid=%s）",

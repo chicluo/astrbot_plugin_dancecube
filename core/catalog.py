@@ -137,7 +137,10 @@ def build_official(lib, path):
     for r in songs:
         mid = r.get("musicId")
         name = r.get("name") or ""
-        genre = GENRE_NAMES.get(_int(r.get("categoryNew")), "其他")
+        # 曲风未知就留空，别默认成「其他」：补充表里的段位谱、下架曲拿不到
+        # MusicCategoryNew（排行榜和账号视角都不返回它们），默认「其他」会
+        # 跟真正属于「其他」类（categoryNew=6）的曲子混成一片，看不出是缺数据
+        genre = GENRE_NAMES.get(_int(r.get("categoryNew"), None), "")
         dur = mmss(r.get("duration"))
         levels = r.get("levels") or []
         if not levels:

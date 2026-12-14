@@ -882,10 +882,17 @@ class MusicLib:
                 lev_old = int(s.get("diff"))
             except (TypeError, ValueError):
                 lev_old = -1
-            cur = next((x for x in lvls if int(x.get("level") or 0) == lv), None)
+            # 唯一键必须是 (定数, levNew)，不能只用定数：
+            # 同一首曲子的两个难度可能定数完全相同（实测某段位谱的
+            # [高]传奇 和 [中]大师 都是定数 17），只按定数去重会把
+            # 第二个难度当成「已存在」，难度永远补不进来。
+            cur = next((x for x in lvls
+                        if int(x.get("level") or 0) == lv
+                        and int(x.get("levNew") or 0) == lev_new), None)
             if cur is None:
                 lvls.append({"level": lv, "levNew": lev_new,
                              "levOld": lev_old, "combo": combo})
+                updated = True
             else:
                 updated = True
                 if combo > int(cur.get("combo") or 0):
@@ -902,7 +909,7 @@ class MusicLib:
             self._save_extra()
         return added
 
-    def learn_from_recent(self, recents):
+    def learn_from_recent(self, recents, owner_map=None):
         """从最近游玩（GetLastPlay）采集曲库缺失的官谱。
 
         为什么需要这条路：全量成绩（GetMyRankNew）会漏掉「当前可打、
@@ -916,7 +923,16 @@ class MusicLib:
 
         判定官谱的依据：不在主曲库、**也不在自制谱库**。自制谱当前能打就
         该在自制谱库里，两边都查不到才认为是官谱。
-        （已知局限：某首自制谱刚下架、玩家还能打的过渡期会被误判，概率极低。）
+
+        **已知漏判（2026-12-15 实测踩到）**：自制谱下架后，**买过它的玩家
+        照样能打**——谱面还在机台里，只是商店列表不再返回。这种曲子在主曲库
+        和自制谱库都查不到，会被当成「新官谱」登记进来，曲名跟着入档，而
+        玩家自制谱的曲名属于个人数据，不能进公开仓库。
+
+        挡它的办法是 ``owner_map``：全量成绩里还留着这些局的 ``ownerType``，
+        自制谱是 2、官谱是 1。调用方传 ``{music_id: ownerType}`` 进来，
+        查得到且不是 1 就跳过。查不到（真的没打过）没法判断，只能放行——
+        真新曲本来就该走这条路。
 
         物量用「分数 ÷ ACC」反推，多次记录取最大值——完整局推得的是真物量，
         中途退出推得偏小，取最大能自然收敛到正确值。
@@ -935,6 +951,10 @@ class MusicLib:
             mid = str(r.get("MusicID") or "")
             name = (r.get("MusicName") or "").strip()
             if not mid or not name or mid in known or mid in custom:
+                continue
+            # 成绩里还有这局 → 能直接问出它是官谱还是自制谱
+            ot = (owner_map or {}).get(mid)
+            if ot is not None and int(ot) != 1:
                 continue
             lev_new = int(r.get("MusicLev") or 0)
             lv = int(r.get("MusicLevel") or 0)
@@ -959,7 +979,11 @@ class MusicLib:
                 added += 1
                 changed = True
             lvls = ent.setdefault("levels", [])
-            cur = next((x for x in lvls if int(x.get("level") or 0) == lv), None)
+            # 同 learn_from_scores：必须按 (定数, levNew) 去重，
+            # 只按定数会把「同定数不同难度」合并掉
+            cur = next((x for x in lvls
+                        if int(x.get("level") or 0) == lv
+                        and int(x.get("levNew") or 0) == lev_new), None)
             if cur is None:
                 lvls.append({"level": lv, "levNew": lev_new,
                              "levOld": lev_old, "combo": combo})
