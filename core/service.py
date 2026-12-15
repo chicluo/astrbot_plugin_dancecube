@@ -1335,7 +1335,7 @@ class DanceCubeService:
                 return
             self._push.set_enabled(ctx.origin, True)
             yield Text(
-                "%s已开启谱面更新推送：每天 08:30–09:00 有更新时发送到这里。" % where
+                "%s已开启谱面更新推送：每天 10:05–10:25 检测到更新就发送到这里。" % where
             )
             return
         if low in ("关", "off", "关闭", "退订"):
@@ -1348,7 +1348,7 @@ class DanceCubeService:
                 yield Text("这里本来就没开推送。")
             return
         if self._push.is_enabled(ctx.origin):
-            yield Text("%s已开启谱面更新推送（每天 08:30–09:00，有更新才发）。" % where)
+            yield Text("%s已开启谱面更新推送（每天 10:05–10:25，有更新才发）。" % where)
         else:
             hint = (
                 "主控可用「/曲目推送 开」开启。"
@@ -1492,23 +1492,30 @@ class DanceCubeService:
             self.logger.warning("[dancecube] 没有运行中的事件循环，跳过定时刷新")
             return
         self._sched_task = loop.create_task(self._scheduler_loop())
-        self.logger.info("[dancecube] 曲库定时刷新已启动（07:30-08:00 刷新，08:30-09:00 推送）")
+        self.logger.info(
+            "[dancecube] 曲库定时刷新已启动（10:05-10:25 随机时刻刷新检测，检测完立即推送）")
 
     async def _scheduler_loop(self):
-        """按「今天做过没有」决定要不要刷新/推送。
+        """每天 10:05-10:25 随机时刻刷新检测一次，检测完**立即**推送。
 
-        不能用「睡到 07:xx → 刷新 → 再睡到 08:xx」这种一次性的长 sleep：
-        中间只要重启一次，长 sleep 就被 CancelledError 掐断，当天的推送会整段丢掉
-        （2026-11-27 就是重启了三次，08:00 没推）。进度落在 push_targets.json 里，
-        重启后能接着做。
+        2026-12-15 改：原先拆成「07:30-08:00 刷新 + 08:30-09:00 推送」两个窗口，
+        中间隔半小时。现在合成一次——随机时刻一到就刷新，刷完立刻推，
+        用户不用在第二个窗口再等。
 
-        空闲时每 5 分钟醒一次就够——刷新和推送各自只有一个时间窗，
-        1 分钟的精度毫无意义，反而让整点附近白转几百圈；临近窗口
-        （±10 分钟）再加密到 30 秒，保证窗口开启后不会等太久。
+        不能用「睡到 10:xx 一次长 sleep」：中间只要重启一次，长 sleep 就被
+        CancelledError 掐断，当天的检测会整段丢掉（2026-11-27 重启三次，
+        08:00 没推）。进度落在 push_targets.json 里，重启后能接着做。
+
+        两段进度各管一件事，所以刷新完崩溃、重启后仍会补推：
+        - `refreshed`：今天已经刷过（变更已写进 pending）
+        - `pushed`：今天的变更已经推完
+
+        空闲时每 5 分钟醒一次就够——只有一个时间窗，1 分钟的精度毫无意义，
+        反而让整点附近白转几百圈；临近窗口（±10 分钟）再加密到 30 秒，
+        保证窗口开启后不会等太久。
         """
-        # 刷新落在 07:30-08:00，推送落在 08:30-09:00，各自每天固定一次
-        refresh_at = None
-        push_at = None
+        # 刷新窗口 10:05-10:25，每天随机一次
+        run_at = None
         while True:
             sleep_s = 300
             try:
@@ -1516,44 +1523,38 @@ class DanceCubeService:
                 today = now.strftime("%Y-%m-%d")
                 prog = self._push.get_progress()
 
-                # 1) 今天该刷新了吗（07:30-08:00 随机）
-                if refresh_at is None or refresh_at.date() != now.date():
-                    base = now.replace(hour=7, minute=30, second=0, microsecond=0)
-                    refresh_at = base + timedelta(minutes=random.randint(0, 30))
-                    if refresh_at <= now and prog["refreshed"] != today:
+                # 1) 今天该跑了吗（10:05-10:25 随机）
+                if run_at is None or run_at.date() != now.date():
+                    base = now.replace(hour=10, minute=5, second=0, microsecond=0)
+                    run_at = base + timedelta(minutes=random.randint(0, 20))
+                    if run_at <= now and prog["refreshed"] != today:
                         # 已经过了随机时刻，但今天还没刷 → 立刻补
-                        refresh_at = now
-                if prog["refreshed"] != today and now >= refresh_at:
+                        run_at = now
+
+                # 2) 到点先刷新检测
+                if prog["refreshed"] != today and now >= run_at:
                     await self._refresh_libraries()
                     self._push.set_progress("refreshed", today)
+                    prog = self._push.get_progress()
 
-                # 2) 今天该推送了吗（08:30-09:00 随机）
-                if push_at is None or push_at.date() != now.date():
-                    base = now.replace(hour=8, minute=30, second=0, microsecond=0)
-                    push_at = base + timedelta(minutes=random.randint(0, 30))
-                    if push_at <= now and prog["pushed"] != today:
-                        push_at = now
-                if prog["pushed"] != today and now >= push_at:
+                # 3) 检测完立即推送，不等第二个窗口。
+                #    条件写成「今天已刷新」而不是「到了 push_at」：这样刷新完
+                #    刚好重启也不会漏推，下一次醒来直接补上。
+                if prog["refreshed"] == today and prog["pushed"] != today:
                     # 只有真的推出去了才记进度；全部失败时 _push_pending 会保留
                     # pending，下一轮自动重试
                     if await self._push_pending():
                         self._push.set_progress("pushed", today)
-                        self.logger.info("[dancecube] 今日曲库推送已完成")
+                        self.logger.info("[dancecube] 今日曲库更新已推送")
                     else:
                         # 留个痕：否则「框架静默 skip」和「根本没跑」在日志里分不清
                         self.logger.info(
                             "[dancecube] 今日曲库推送未完成，最快 %d 秒后重试", 30)
 
-                # 还没到点的任务，按「离最近的窗口还有多久」决定醒来间隔：
+                # 还没到点，按「离窗口还有多久」决定醒来间隔：
                 # 10 分钟内 → 30 秒；否则 5 分钟
-                pending = []
-                if prog["refreshed"] != today and refresh_at:
-                    pending.append(refresh_at)
-                if prog["pushed"] != today and push_at:
-                    pending.append(push_at)
-                if pending:
-                    nearest = min(pending)
-                    left = (nearest - now).total_seconds()
+                if prog["refreshed"] != today and run_at:
+                    left = (run_at - now).total_seconds()
                     if 0 <= left <= 600:
                         sleep_s = 30
             except asyncio.CancelledError:
@@ -1606,9 +1607,11 @@ class DanceCubeService:
             src = getattr(lib, "last_official_source", "") or "未知"
             if src == "排行榜":
                 self.logger.info(
-                    "[dancecube] 官谱已定时刷新（%s：%d 页全量，补回物量 %d 条）",
+                    "[dancecube] 官谱已定时刷新（%s：%d 页全量，"
+                    "补回物量 %d + 曲风 %d）",
                     src, getattr(lib, "last_ranking_pages", 0),
-                    getattr(lib, "last_combo_filled", 0))
+                    getattr(lib, "last_combo_filled", 0),
+                    getattr(lib, "last_genre_from_union", 0))
             else:
                 self.logger.info("[dancecube] 官谱已定时刷新（%s：%d 个账号）",
                                  src, getattr(lib, "last_union_accounts", 0))
@@ -1659,7 +1662,7 @@ class DanceCubeService:
         changes["date"] = datetime.now().strftime("%Y-%m-%d")
         self._push.save_pending(changes)
         self.logger.info(
-            "[dancecube] 曲库变更：官谱 +%d/-%d，自制谱 +%d/-%d（等 08:30-09:00 推送）",
+            "[dancecube] 曲库变更：官谱 +%d/-%d，自制谱 +%d/-%d（检测完立即推送）",
             len(changes["official_new"]),
             len(changes["official_gone"]),
             len(changes["user_new"]),
@@ -1683,7 +1686,7 @@ class DanceCubeService:
         return "\n".join(lines)
 
     async def _push_pending(self, exclude_umo: str = "", want_text: bool = False):
-        """把早八该发的变更推给所有已开启的会话，推完即清。
+        """把当天的曲库变更推给所有已开启的会话，推完即清。
 
         返回 True 表示可以记「今天推过了」；返回 False 表示还该重试
         （没配置 notifier、没有订阅目标、或者全部会话都失败）。

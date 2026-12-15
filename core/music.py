@@ -342,6 +342,9 @@ class MusicLib:
         self._size = None
         # 官谱补充表（段位考试谱、个别机台独占曲），懒加载
         self._extra = None
+        # 排行榜最近一次全量返回的 MusicID 集合（懒加载）：只有这里面的
+        # 曲子才允许从补充表里剪掉，独占曲永远不在里面，所以删不到。
+        self._ranking_ids = None
         # 上次扫成绩的指纹（条数 + 最新时间）：一样就不再重扫，
         # 避免用户反复查分时每次都在后台遍历几千条
         self._learned_sig = None
@@ -354,6 +357,8 @@ class MusicLib:
         self.last_combo_filled = 0
         # 旧缓存也补不上、额外拉个人视角补回来的物量条数
         self.last_combo_from_union = 0
+        # 同上，但补的是曲风（排行榜不返回 MusicCategoryNew）
+        self.last_genre_from_union = 0
         # 旧缓存里有、这次数据源没拿到的曲目数（保留下来，不让条数缩水）
         self.last_kept_extra = 0
         # 排行榜翻了多少页，出问题时便于判断是接口变了还是网络断了
@@ -766,6 +771,32 @@ class MusicLib:
     def _user_path(self):
         return str(self.cache_path).replace(".json", "_user.json")
 
+    def _ranking_path(self):
+        """排行榜最近一次全量返回的 MusicID 列表。
+
+        用途只有一个：判断补充表里某条是不是「官方稳定收录的」。
+        排行榜是全量 1040 首、**不依赖登录态**，它返回了就说明公开可查；
+        账号并集独有的曲子（`Accredit=5` 那类）不在里面，token 一失效
+        就查不到，所以绝不能按「主曲库有」来删。
+        """
+        return str(self.cache_path).replace(".json", "_ranking.json")
+
+    def load_ranking_ids(self):
+        """读排行榜 ID 集合；没跑过排行榜时返回空集（此时一律不剪枝）。"""
+        if self._ranking_ids is not None:
+            return self._ranking_ids
+        try:
+            with open(self._ranking_path(), encoding="utf-8") as f:
+                raw = json.load(f)
+            self._ranking_ids = {str(x) for x in raw if str(x).strip()}
+        except (OSError, ValueError, TypeError):
+            self._ranking_ids = set()
+        return self._ranking_ids
+
+    def _save_ranking_ids(self):
+        return _atomic_json(self._ranking_path(),
+                            sorted(self._ranking_ids or (), key=str))
+
     # 供外部读取缓存快照（不做加载、不发请求）
     def official_path(self):
         return self._official_path()
@@ -1159,15 +1190,25 @@ class MusicLib:
         return records
 
     def prune_extra(self):
-        """清理补充表：主曲库已经收录、且字段齐全的条目删掉。
+        """清理补充表：**排行榜也收录了**、且主曲库字段齐全的条目才删。
 
         补充表是兜底，不是第二份曲库。某首曲子后来重新上架、排行榜收进去了，
         留在补充表里就是纯冗余——查询时白跑一轮比对，还容易让人误以为
         它仍然是「缺失曲目」。
 
-        保留两种情况：
+        **判断依据必须是「排行榜全量返回过」，不能只看「主曲库有」**
+        （2026-12-15 修）：主曲库是排行榜 + 账号并集的合并结果，
+        `Accredit=5` 那类机台独占曲（China-O / China-X）只有账号视角能看到，
+        排行榜永远不返回。按「主曲库有」删会把它们清掉，而账号 token 一失效、
+        刷新退回排行榜（1040 首），这两首就彻底查不到了——补充表是它们
+        唯一的兜底。
+
+        保留三种情况：
+        - 排行榜没收录（独占曲、段位考试谱、已下架曲）
         - 主曲库没有这首（仍靠补充表提供）
         - 主曲库有、但某个谱面缺物量（留着补字段）
+
+        拿不到排行榜 ID 表时**一律不删**：宁可留冗余，也不能删错。
 
         返回删除条数。调用点在官谱刷新成功之后。
         """
@@ -1177,8 +1218,13 @@ class MusicLib:
         primary = {str(x.get("MusicID") or ""): x for x in (self._official or [])}
         if not primary:
             return 0
+        ranking = self.load_ranking_ids()
+        if not ranking:
+            return 0
         removed = 0
         for mid in list(extra):
+            if mid not in ranking:
+                continue        # 排行榜都不返回它，删了就真没了
             cur = primary.get(mid)
             if cur is None:
                 continue
@@ -1230,38 +1276,61 @@ class MusicLib:
                     n += 1
         return n
 
+    def _count_genre_gaps(self, songs):
+        """数一下有多少首缺曲风。
+
+        排行榜只给曲名和定数，**不带 MusicCategoryNew**；新歌第一次上榜时
+        旧缓存里也没有它，合并完就是空的。曲风空着不算错（导出时留白），
+        但能补就补——账号并集带这个字段。
+        """
+        return sum(1 for s in (songs or [])
+                   if s.get("MusicCategoryNew") is None)
+
     def _fill_combo_from_union(self, songs):
         """用账号并集补物量（排行榜不返回 MusicCombo，个人视角才返回）。
+
+        顺带补曲风：`MusicCategoryNew` 排行榜同样不返回，缺的成因和物量
+        一模一样（新歌首登榜、历史缓存里没有）。既然并集已经拉下来了，
+        两个字段一起补，省掉第二次请求。
 
         为什么必须单独补：排行榜翻页拿到的 1040 首里**一个物量都没有**，
         全靠 `_merge_official_extra` 从旧缓存捞。但旧缓存也是排行榜刷的话
         就是空的——新歌第一次上榜时必然缺口，光靠历史缓存补不上。
 
         只在真有缺口时才拉并集（需要 token、约 2 秒），没缺口一次请求都不发。
-        返回补到的物量条数。
+        返回补到的字段条数（物量谱面数 + 曲风曲目数）。
         """
         need = self._count_combo_gaps(songs)
-        if not need:
+        genre_need = self._count_genre_gaps(songs)
+        if not need and not genre_need:
             return 0
         try:
             union = self._fetch_official_union()
         except Exception as e:  # noqa: BLE001
-            self.last_error = "补物量时拉账号并集失败：%s" % e
-            self.logger.debug("[dancecube] 补物量失败：%s", e)
+            self.last_error = "补物量/曲风时拉账号并集失败：%s" % e
+            self.logger.debug("[dancecube] 补物量/曲风失败：%s", e)
             return 0
         table = {}
+        genres = {}
         for song in union or []:
             mid = str(song.get("MusicID") or "")
+            cat = song.get("MusicCategoryNew")
+            if mid and cat is not None:
+                genres[mid] = cat
             for it in song.get("MusicItemList") or []:
                 combo = int(it.get("MusicCombo") or 0)
                 if not mid or combo <= 0:
                     continue
                 table[(mid, it.get("MusicLevNew"), it.get("MusicLevel"))] = combo
-        if not table:
+        if not table and not genres:
             return 0
         filled = 0
+        genre_filled = 0
         for song in songs:
             mid = str(song.get("MusicID") or "")
+            if song.get("MusicCategoryNew") is None and mid in genres:
+                song["MusicCategoryNew"] = genres[mid]
+                genre_filled += 1
             for it in song.get("MusicItemList") or []:
                 if it.get("MusicCombo") or int(it.get("MusicLevel") or 0) <= 0:
                     continue
@@ -1270,7 +1339,8 @@ class MusicLib:
                     it["MusicCombo"] = c
                     filled += 1
         self.last_combo_from_union = filled
-        return filled
+        self.last_genre_from_union = genre_filled
+        return filled + genre_filled
 
     def refresh_official(self, fast=False):
         """强制重拉官谱并写盘，成功返回 True（定时任务用）。
@@ -1290,11 +1360,17 @@ class MusicLib:
             return False  # 已有线程在拉
         songs = None
         source = ""
+        ranking_ids = None
         try:
             if not fast:
                 try:
                     songs = self._fetch_official_ranking()
                     source = "排行榜"
+                    # 先记下排行榜这一版的全量 ID，供 prune_extra 判断
+                    # 「哪些曲子是公开稳定可查的」。必须在合并旧缓存之前取：
+                    # 合并后的列表会混进账号并集独有的曲子。
+                    ranking_ids = {str(x.get("MusicID")) for x in songs
+                                   if str(x.get("MusicID") or "").strip()}
                 except Exception as e:  # noqa: BLE001
                     self.last_error = "排行榜拉取失败，回退账号并集：%s" % e
                     songs = None
@@ -1315,16 +1391,26 @@ class MusicLib:
         songs, filled = self._merge_official_extra(songs)
         self.last_combo_filled = filled
         # 合并完还有缺口说明旧缓存里也没有（新歌首次上榜），
-        # 这时才去拉个人视角补——排行榜天生不带 MusicCombo
-        if self._count_combo_gaps(songs):
+        # 这时才去拉个人视角补——排行榜天生不带 MusicCombo 和曲风。
+        # 两个缺口都要查：只补物量不补曲风的话，新歌的曲风会一直空着
+        # （导出表里那几行「其他」列空着，看不出是缺数据还是真没有）。
+        if self._count_combo_gaps(songs) or self._count_genre_gaps(songs):
             self._fill_combo_from_union(songs)
         # 曲库视角按账号授权走，条数会跳（实测 940 / 1040 / 1042）。
         # 并集那条路条数只会稳步增长；排行榜那条是固定全量。
         self._official = [_norm_official(x) for x in songs]
+        errors = []
+        if ranking_ids:
+            # 落盘：重启后仍能安全剪枝，不用等下一次排行榜翻页
+            self._ranking_ids = ranking_ids
+            if not self._save_ranking_ids():
+                errors.append("排行榜 ID 表写入失败")
         # 补充表是兜底：主曲库已经收进去的条目就没必要留着
         self.prune_extra()
         # 写盘失败不影响本次结果（内存已是新数据），但得留痕，否则重启回旧数据没法解释
-        self.last_error = "" if _atomic_json(self._official_path(), songs) else "官谱缓存写入失败"
+        if not _atomic_json(self._official_path(), songs):
+            errors.append("官谱缓存写入失败")
+        self.last_error = "；".join(errors)
         self.last_official_source = source
         return True
 

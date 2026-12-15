@@ -129,7 +129,7 @@ class DanceCube(star.Star):
 
         框架的 `send_by_session` 对群聊要求 `_session_scene[session_id] == "group"`，
         而这个缓存只在收到群消息时才由适配器填充；服务器重启后群里没人说话，
-        早八补推就会被静默跳过（日志 `No cached msg_id ... skip`），
+        定时推送就会被静默跳过（日志 `No cached msg_id ... skip`），
         `send_message` 仍返回 True。`remember_session_scene()` 是公开方法
         （AstrBot 4.29.4 起就有），所以这里自己补一次。
 
