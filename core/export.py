@@ -12,7 +12,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .client import _time_key
-from .catalog import auto_widths, fit_width
+from .catalog import auto_widths
 from .safe import safe_cell
 
 DEFAULT_EXPORT_DIR = ""

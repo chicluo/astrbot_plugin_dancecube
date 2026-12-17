@@ -59,10 +59,6 @@ def set_verify_tls(verify):
     _VERIFY = bool(verify)
 
 
-def verify_tls():
-    return _VERIFY
-
-
 def ctx():
     """返回 SSLContext；关闭校验时等价于插件旧行为。"""
     c = ssl.create_default_context()

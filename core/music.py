@@ -16,7 +16,6 @@ import json
 import threading
 
 import os
-import re
 import time
 import urllib.parse
 import urllib.request
@@ -79,10 +78,18 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-OFFICIAL_TTL = 24 * 3600
-USER_TTL = 6 * 3600
 
 HIDDEN_SONG_IDS = {"3461", "672", "833", "4023", "4024", "4025", "6873", "6874", "6875"}
+
+# 排行榜的 musicIndex 是**曲风分类**，不是分页。实测每个分类里的曲子曲风唯一，
+# 所以按分类翻页能顺手把 MusicCategoryNew 反推出来，省掉一次要 token 的并集。
+#   1 = 最新（混排，别用来推曲风）  2 = 国语  3 = 粤语（官方已全下架，返回空）
+#   4 = 韩文                        5 = 欧美  6 = 其他  7 = 空
+# 注意 musicIndex 的编号和 MusicCategoryNew 不是同一套：这里 4 是韩文，
+# 而 MusicCategoryNew 的 4 是欧美。别混用。
+RANKING_INDEX_GENRE = {2: 1, 4: 3, 5: 4, 6: 6}
+# 默认按这四类翻；曲风齐全，代价比 musicIndex=0 多 2 页
+RANKING_GENRE_INDEXES = (2, 4, 5, 6)
 
 # 曲库视角按账号授权走：不同账号 GetValidMusicList 返回的条数并不一致
 # （实测 940 / 1040 / 1042），差的是「该账号的机台能看到的曲目」。
@@ -142,11 +149,6 @@ def _load_tokens(plugin_data_dir, preferred_uids=None):
     """返回所有可用 token，配置里点名的账号优先。"""
     return [tok for _uid, tok, _exp in
             _load_token_entries(plugin_data_dir, preferred_uids)]
-
-
-def _find_token(plugin_data_dir):
-    tokens = _load_tokens(plugin_data_dir)
-    return tokens[0] if tokens else None
 
 
 # 自制谱是按页拉的，pagesize=1000 时单页实测 2.5MB 上下（2B 的曲名、标签、
@@ -640,67 +642,83 @@ class MusicLib:
         self.last_union_accounts = ok
         return list(merged.values())
 
-    def _fetch_official_ranking(self):
+    def _fetch_official_ranking(self, indexes=(0,)):
         """翻页拉排行榜拿全量官谱（**不需要 token**）。
 
         `GetValidMusicList` 是按账号授权返回的，单账号只有 940~1042 首，
-        要凑全量就得让部署者配多个账号。排行榜这条路完全绕开登录态：
+        要凑全量就得让部署者配多个账号。排行榜这条路完全绕开登录态。
 
-        - 实测 ``musicIndex=0`` 翻到第 53 页为空，去重后正好 1040 首，
-          和我们并集出来的官谱表 100% 吻合，零重复
-        - 每条带 ``Name`` / ``MusicDataItemList``（定数、难度档）
-        - 但**没有** ``MusicCombo``（物量）和 ``MusicCategoryNew``（曲风），
-          这两样得靠旧缓存补，见 ``_merge_official_extra``
+        **两个入口，内容完全等价，区别只在曲风**（2026-12-18 实测）：
+
+        - ``indexes=(2,4,5,6)``：按曲风分类翻四遍，共 55 页 / 1050 首 /
+          约 58 秒。每个分类**里的曲子曲风唯一**，直接由 ``musicIndex``
+          反推 ``MusicCategoryNew``，不用 token 也不用事后补。
+        - ``indexes=(0,)``：全量翻一遍，53 页 / 1050 首 / 约 60 秒。
+          带目录和封面，但**没有曲风**，只能靠账号并集补。
+
+        两者逐字段比对过：ID 集合、曲名、定数、难度档、封面 URL **全部一致**，
+        唯一的差别就是前者自带曲风。所以默认走分类那条，失败才退回全量。
+
+        两条路都**没有** ``MusicCombo``（物量）——这是排行榜的硬缺口，
+        任何 ``musicIndex`` 都不返回，只能靠账号并集补。
 
         接口还会返回 ``Cover``（封面直链），但**我们不用**，所以不往下传——
         存了只会让 1MB 的缓存文件白胖一圈。
 
-        代价是 53 个请求、约 65 秒，所以只给定时刷新和 ``/立即推送 全量`` 用；
+        代价是五十多个请求、约一分钟，所以只给定时刷新和 ``/立即推送 全量`` 用；
         首次没有缓存时仍然走快的 ``GetValidMusicList``，不然第一次搜索要干等一分钟。
         """
         base = "/Dance/api/User/GetMusicRankingNew"
         merged = {}
-        page = 1
-        while page <= 80:                      # 正常 53 页，留余量防死循环
-            # **不能带 Authorization**：带上就退回账号视角了——实测同一个
-            # 接口带 token 只有 940 首（47 页），裸请求才是全量 1040 首（53 页）。
-            # 这条链路的价值就在于完全不依赖登录态，别再用 self._fetch。
-            url = BASE + base + "?" + urllib.parse.urlencode(
-                {"musicIndex": 0, "page": page, "pagesize": 50})
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with net.urlopen(req, timeout=40) as r:
-                d = net.read_json_body(r)
-            items = (d or {}).get("List") or []
-            if not items:
-                break
-            for x in items:
-                mid = str(x.get("MusicID") or "")
-                if not mid or mid in merged:
-                    continue
-                levels = []
-                for it in x.get("MusicDataItemList") or []:
-                    # 只取定数。接口里的 UserName 是**该难度榜一玩家**，
-                    # 每有人 AP 就会变，不是谱师，所以一个字段都不留。
-                    levels.append({
-                        # 排行榜用 MusicLev / MusicLevOld，我们的标准格式用
-                        # MusicLevNew / MusicLev；MusicLevel 是定数，两边一致
-                        "MusicLev": it.get("MusicLevOld"),
-                        "MusicLevNew": it.get("MusicLev"),
-                        "MusicLevel": it.get("MusicLevel"),
-                        # 物量排行榜不给，留空由旧缓存补
-                        "MusicCombo": 0,
-                    })
-                merged[mid] = {
-                    # 只留真正会被读取的：曲名 + 定数。封面、榜一玩家
-                    # （接口里的 UserName）、Accredit 全部丢掉——它们只在
-                    # 传输层出现，不进缓存。
-                    "MusicID": x.get("MusicID"),
-                    "Name": x.get("Name"),
-                    "MusicItemList": levels,
-                }
-            page += 1
-            time.sleep(0.15)                   # 53 页别打太急
-        self.last_ranking_pages = page - 1
+        pages_total = 0
+        for mi in indexes:
+            page = 1
+            while page <= 80:                  # 单分类最多 20 页，留余量防死循环
+                # **不能带 Authorization**：带上就退回账号视角了——实测同一个
+                # 接口带 token 只有 940 首（47 页），裸请求才是全量 1050 首。
+                # 这条链路的价值就在于完全不依赖登录态，别再用 self._fetch。
+                url = BASE + base + "?" + urllib.parse.urlencode(
+                    {"musicIndex": mi, "page": page, "pagesize": 50})
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with net.urlopen(req, timeout=40) as r:
+                    d = net.read_json_body(r)
+                items = (d or {}).get("List") or []
+                if not items:
+                    break
+                for x in items:
+                    mid = str(x.get("MusicID") or "")
+                    if not mid or mid in merged:
+                        continue
+                    levels = []
+                    for it in x.get("MusicDataItemList") or []:
+                        # 只取定数。接口里的 UserName 是**该难度榜一玩家**，
+                        # 每有人 AP 就会变，不是谱师，所以一个字段都不留。
+                        levels.append({
+                            # 排行榜用 MusicLev / MusicLevOld，我们的标准格式用
+                            # MusicLevNew / MusicLev；MusicLevel 是定数，两边一致
+                            "MusicLev": it.get("MusicLevOld"),
+                            "MusicLevNew": it.get("MusicLev"),
+                            "MusicLevel": it.get("MusicLevel"),
+                            # 物量排行榜不给，留空由旧缓存补
+                            "MusicCombo": 0,
+                        })
+                    song = {
+                        # 只留真正会被读取的：曲名 + 定数。封面、榜一玩家
+                        # （接口里的 UserName）、Accredit 全部丢掉——它们只在
+                        # 传输层出现，不进缓存。
+                        "MusicID": x.get("MusicID"),
+                        "Name": x.get("Name"),
+                        "MusicItemList": levels,
+                    }
+                    # 分类翻页时曲风直接由 musicIndex 反推；全量翻页没有这个信息
+                    cat = RANKING_INDEX_GENRE.get(mi)
+                    if cat is not None:
+                        song["MusicCategoryNew"] = cat
+                    merged[mid] = song
+                page += 1
+                time.sleep(0.15)               # 五十多页别打太急
+            pages_total += page - 1
+        self.last_ranking_pages = pages_total
         return list(merged.values())
 
     def _merge_official_extra(self, fresh):
@@ -1345,15 +1363,18 @@ class MusicLib:
     def refresh_official(self, fast=False):
         """强制重拉官谱并写盘，成功返回 True（定时任务用）。
 
-        两条数据源，按场景分工：
+        数据源按「快慢 + 覆盖度」分三档，**前面的失败才走后面的**：
 
-        - ``fast=True``：走 ``GetValidMusicList`` 并集（约 2 秒），**但要 token**。
-          首次没有缓存时用它，避免第一次搜索干等一分钟。
-        - 默认：走排行榜翻页（53 页约 65 秒），**不需要 token**，全量 1040 首
-          且带封面。拿不到物量和曲风，从旧缓存补；补不到的（新歌）
-          就空着，等下次 ``fast`` 或另一路自然补上。
+        1. ``fast=True``：``GetValidMusicList`` 并集（约 2 秒），**要 token**。
+           首次没有缓存时用它，避免第一次搜索干等一分钟。
+        2. 默认·首选：排行榜**按曲风分类**翻页（2/4/5/6 共 55 页约 60 秒），
+           **不需要 token**，全量 1050 首 + 封面 + **曲风**。物量仍然缺，
+           由 ``_fill_combo_from_union`` 用账号并集补。
+        3. 默认·兜底：分类翻页失败 → 排行榜全量翻页（``musicIndex=0``，
+           53 页约 60 秒）。目录/封面/定数与第 2 档逐字段一致，只少了曲风，
+           那就连曲风也一起靠并集补。
 
-        排行榜失败时自动退回 ``GetValidMusicList``，两个都挂才算失败。
+        三档都失败才退回 ``GetValidMusicList`` 并集；全挂才算刷新失败。
         """
         if not _OFFICIAL_LOCK.acquire(blocking=False):
             self.last_error = "上一次官谱刷新还没结束"
@@ -1363,17 +1384,28 @@ class MusicLib:
         ranking_ids = None
         try:
             if not fast:
+                # 首选：按曲风分类翻，自带 MusicCategoryNew
                 try:
-                    songs = self._fetch_official_ranking()
-                    source = "排行榜"
+                    songs = self._fetch_official_ranking(RANKING_GENRE_INDEXES)
+                    source = "曲风分类"
                     # 先记下排行榜这一版的全量 ID，供 prune_extra 判断
                     # 「哪些曲子是公开稳定可查的」。必须在合并旧缓存之前取：
                     # 合并后的列表会混进账号并集独有的曲子。
                     ranking_ids = {str(x.get("MusicID")) for x in songs
                                    if str(x.get("MusicID") or "").strip()}
                 except Exception as e:  # noqa: BLE001
-                    self.last_error = "排行榜拉取失败，回退账号并集：%s" % e
+                    self.last_error = "曲风分类拉取失败，回退全量排行榜：%s" % e
                     songs = None
+                # 兜底一：全量排行榜，曲风靠并集补
+                if not songs:
+                    try:
+                        songs = self._fetch_official_ranking((0,))
+                        source = "排行榜"
+                        ranking_ids = {str(x.get("MusicID")) for x in songs
+                                       if str(x.get("MusicID") or "").strip()}
+                    except Exception as e:  # noqa: BLE001
+                        self.last_error = "排行榜也失败，回退账号并集：%s" % e
+                        songs = None
             if not songs:
                 songs = self._fetch_official_union()
                 source = "账号并集"
@@ -1390,10 +1422,10 @@ class MusicLib:
         # 谁都不能直接把对方的数据抹掉
         songs, filled = self._merge_official_extra(songs)
         self.last_combo_filled = filled
-        # 合并完还有缺口说明旧缓存里也没有（新歌首次上榜），
-        # 这时才去拉个人视角补——排行榜天生不带 MusicCombo 和曲风。
-        # 两个缺口都要查：只补物量不补曲风的话，新歌的曲风会一直空着
-        # （导出表里那几行「其他」列空着，看不出是缺数据还是真没有）。
+        # 合并完还有缺口说明旧缓存里也没有（新歌首次上榜），这时才去拉个人视角。
+        # 排行榜**任何** musicIndex 都不带 MusicCombo，所以物量缺口基本恒存在；
+        # 曲风在「曲风分类」那条路上自带，只有退回全量排行榜/账号并集时才可能缺。
+        # 两个条件都要查：只补物量不补曲风的话，兜底路径下新歌曲风会一直空着。
         if self._count_combo_gaps(songs) or self._count_genre_gaps(songs):
             self._fill_combo_from_union(songs)
         # 曲库视角按账号授权走，条数会跳（实测 940 / 1040 / 1042）。
@@ -1413,10 +1445,6 @@ class MusicLib:
         self.last_error = "；".join(errors)
         self.last_official_source = source
         return True
-
-    def busy(self):
-        """是否有线程正在全量拉取。"""
-        return _LOAD_LOCK.locked() or _OFFICIAL_LOCK.locked()
 
     # ---------------------------------------------------------- 自制谱
     def load_user(self, force=False):
@@ -1556,41 +1584,6 @@ class MusicLib:
                     best[key] = r
             out = [best[k] for k in order]
         return self._attach_duration([self.enrich_user(r) for r in out[:limit]])
-
-    def find_in_question(self, question):
-        q = (question or "").strip()
-        if not q:
-            return None
-        qlow = q.lower()
-        for loader in (self.load_official, self.load_user):
-            try:
-                records = loader()
-            except LibraryBusy:
-                continue
-            except Exception as e:  # noqa: BLE001
-                self._note_load_error("匹配问题里的曲名", e)
-                continue
-            best = None
-            for r in records:
-                name = (r.get("name") or "").strip()
-                if len(name) >= 2 and name.lower() in qlow:
-                    if best is None or len(name) > len(best.get("name") or ""):
-                        best = r
-            if best is not None:
-                return self._attach_duration([self.enrich_user(best)])[0]
-        for token in re.findall(r"(?<![\d.])#?(\d{1,6})(?![\d.])", q):
-            mid = int(token)
-            for loader in (self.load_official, self.load_user):
-                try:
-                    for r in loader():
-                        if int(r.get("musicId") or 0) == mid:
-                            return self._attach_duration([self.enrich_user(r)])[0]
-                except LibraryBusy:
-                    continue
-                except Exception as e:  # noqa: BLE001
-                    self._note_load_error("匹配问题里的曲 ID", e)
-                    continue
-        return None
 
     # ---------------------------------------------------------- 补充 show+
     def enrich_user(self, record):

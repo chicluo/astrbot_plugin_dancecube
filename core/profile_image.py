@@ -13,14 +13,9 @@
 from PIL import Image, ImageDraw
 
 from .image import (
-    C_ACCENT,
-    C_ACCENT2,
     C_DIM,
-    C_MUTED,
-    C_TEXT,
     F_BOLD,
     F_LIGHT,
-    F_REG,
     M,
     W,
     draw_footer,
@@ -45,10 +40,6 @@ GRADE_BINS = [
     ("A", lambda a: 85 <= a < 90, (140, 140, 190)),
     ("未达标", lambda a: a < 85, (120, 120, 140)),
 ]
-
-GENRE_ORDER = [("国语", (255, 165, 110)), ("欧美", (123, 140, 255)),
-               ("韩文", (79, 227, 193)), ("其他", (160, 160, 180))]
-
 
 def _ladder_name(grade):
     try:

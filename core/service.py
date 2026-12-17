@@ -210,7 +210,6 @@ def _harden_nt(path, is_dir):
 
         # 当前用户：先取 token 里的 User SID
         try:
-            import ctypes.wintypes as wt
             token = ctypes.c_void_p()
             advapi32.OpenProcessToken.argtypes = [
                 ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
@@ -750,7 +749,12 @@ class DanceCubeService:
         except Exception as e:  # noqa: BLE001
             self.logger.warning("[dancecube] R12 建池失败（uid=%s）：%s",
                                 uid, safe_error(e))
-        self._learn_extra_bg(player)
+        # 必须丢线程：`_learn_extra_bg` 里会遍历两千多条成绩、缓存没命中时
+        # 还要发 5 个 GetMyRankNew（最坏一两秒）。这里原本是直接同步调用，
+        # 而 `_r12_build_bg` 是 create_task 起的协程，等于把整段活干在事件循环
+        # 里——2026-12-16 那几次 Event loop lag（56s/92s/170s）虽不能全归给它，
+        # 但这类同步调用是同一类问题，别留。
+        await asyncio.to_thread(self._learn_extra_bg, player)
 
     def _spawn_learn(self, player):
         """把补充表登记丢到后台跑，出错只记 debug。
@@ -1601,11 +1605,12 @@ class DanceCubeService:
 
         ok = await self._refresh_with_backoff(lib, lib.refresh_official, "官谱")
         if ok:
-            # 两个数据源：排行榜（无 token，全量 1040 首 + 封面）和
-            # 账号并集（要 token，只有账号视角能看到的那部分）。日志要能分清，
-            # 否则「今天少了几十首」复盘时看不出走的是哪条。
+            # 三条路，日志要能分清走的是哪条：
+            #   曲风分类 —— 排行榜按 2/4/5/6 翻，自带曲风，免 token（首选）
+            #   排行榜   —— musicIndex=0 全量，曲风要并集补（兜底）
+            #   账号并集 —— 要 token，只有账号视角能看到的那部分（最后手段）
             src = getattr(lib, "last_official_source", "") or "未知"
-            if src == "排行榜":
+            if src in ("曲风分类", "排行榜"):
                 self.logger.info(
                     "[dancecube] 官谱已定时刷新（%s：%d 页全量，"
                     "补回物量 %d + 曲风 %d）",
