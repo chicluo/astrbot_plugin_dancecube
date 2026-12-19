@@ -30,7 +30,7 @@ from . import login as dc_login
 from . import music as dc_music
 from . import net
 from .client import Player
-from .export import EXPORT_KINDS, export_scores
+from .export import EXPORT_KINDS, MATCH_KINDS, export_matches, export_scores
 from .image_r12 import build_r12
 from .profile_image import build_info
 from .push import PushStore
@@ -311,6 +311,11 @@ def file_send_hint(err):
     return "可能是网络波动或接口临时异常，稍后再试即可。"
 
 
+# 同时进行的导出任务上限。一次导出要拉几百到几千局记录、逐个查对手昵称，
+# 堆多了既撞官方接口限速，内存也吃不消；超出的排队等。
+EXPORT_CONCURRENCY = 2
+
+
 class DanceCubeService:
     """把命令逻辑从框架里拆出来，所有方法只依赖 RequestContext。"""
 
@@ -329,6 +334,9 @@ class DanceCubeService:
         dc_client.set_music_library_path(self.data_dir / "music" / "music_library.json")
         self._pending: dict[str, asyncio.Task] = {}
         self._last_call: dict[str, float] = {}
+        # 导出限流：Semaphore 懒建（要在事件循环里），running 只用于提示排队
+        self._export_sem = None
+        self._export_running = 0
         self._catalog_lock = asyncio.Lock()
         self._mlib = None
         self._warned_openid = False
@@ -1198,7 +1206,7 @@ class DanceCubeService:
     # ------------------------------------------------------------ 导出成绩
     @staticmethod
     def _export_kind(ctx, arg):
-        """从消息里解析导出范围：官谱 / 自制谱 / 全部。"""
+        """从消息里解析导出范围：官谱 / 自制谱 / 天梯 / 战队 / 全部。"""
         text = (ctx.text or "").strip()
         for prefix in ("/", "／"):
             if text.startswith(prefix):
@@ -1209,17 +1217,56 @@ class DanceCubeService:
                 text = text[len(cmd):].strip()
                 break
         text = text or (arg or "").strip()
+        if "全民星" in text:
+            return "quanmin"
+        if "天梯" in text:
+            return "ladder"
+        if "战队" in text:
+            return "team"
         if "官谱" in text:
             return "official"
         if "自制" in text:
             return "user"
         return "all"
 
+    @staticmethod
+    def _export_season(ctx, arg):
+        """解析分赛季参数：「天梯S5」「S5」「天梯 5」→ 'S5'；没写返回空串。"""
+        text = "%s %s" % (ctx.text or "", arg or "")
+        m = re.search(r"[Ss]\s*(\d{1,2})(?!\d)", text)
+        if m:
+            return "S" + m.group(1)
+        # 只写数字时必须紧跟「天梯」，免得把别的数字当赛季
+        m = re.search(r"天梯\s*(\d{1,2})(?!\d)", text)
+        return "S" + m.group(1) if m else ""
+
     async def export(self, ctx: RequestContext, arg: str = ""):
         if not self.allowed(ctx):
             return
         kind = self._export_kind(ctx, arg)
-        label = EXPORT_KINDS.get(kind, EXPORT_KINDS["all"])
+        season = self._export_season(ctx, arg) if kind == "ladder" else ""
+        if kind in MATCH_KINDS:
+            label, _t = MATCH_KINDS[kind]
+        else:
+            label = EXPORT_KINDS.get(kind, EXPORT_KINDS["all"])
+        if season:
+            label = "%s_%s" % (label, season)
+        if self._export_sem is None:
+            self._export_sem = asyncio.Semaphore(EXPORT_CONCURRENCY)
+        # 排队时先说一声，别让人以为卡住了（acquire 之前没有 await，判断是原子的）
+        if self._export_running >= EXPORT_CONCURRENCY:
+            yield Text("当前已有 %d 个导出在跑，你的任务已排队，前面的结束后自动开始…"
+                       % self._export_running)
+        async with self._export_sem:
+            self._export_running += 1
+            try:
+                async for item in self._export_run(ctx, kind, season, label):
+                    yield item
+            finally:
+                self._export_running -= 1
+
+    async def _export_run(self, ctx, kind, season, label):
+        """真正干活的部分，已经拿到并发名额。"""
         player, err = await self._player(ctx)
         if not player:
             yield Text(err)
@@ -1227,13 +1274,25 @@ class DanceCubeService:
         yield Text("正在拉取%s并生成 xlsx，请稍候…" % label)
         out_dir = self._export_dir()
         try:
-            path, n, name, role_id = await asyncio.to_thread(
-                export_scores, player, out_dir, kind
-            )
+            if kind in MATCH_KINDS:
+                path, n, name, role_id = await asyncio.to_thread(
+                    export_matches, player, out_dir, kind, season
+                )
+            else:
+                path, n, name, role_id = await asyncio.to_thread(
+                    export_scores, player, out_dir, kind
+                )
         except Exception as e:  # noqa: BLE001
             yield Text("导出失败：%s" % safe_error(e))
             return
         self.logger.info("成绩导出：%s（角色 %s，%s）%d 条 -> %s", name, role_id, label, n, path)
+        if kind in MATCH_KINDS:
+            # 顺手扫一遍这个号的成绩/最近游玩，把段位曲、下架曲补进补充表；
+            # 后台线程跑，不阻塞本次导出（下次导出就能用上新补的曲名）。
+            self._spawn_learn(player)
+            yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
+            yield File(str(path), Path(path).name)
+            return
         # 导出时全量成绩已在 player 里缓存，这里再取一次不发请求（Player.scores
         # 有内存缓存），顺手把曲库缺失的官谱记进补充表：段位考试谱、已下架曲
         # 都只能从成绩里捞。指纹没变时内部会直接跳过。
@@ -1242,6 +1301,134 @@ class DanceCubeService:
         await asyncio.to_thread(self._snapshot_ratio, player, "export")
         yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
         yield File(str(path), Path(path).name, )
+
+    # ------------------------------------------------------------ 收藏
+    @staticmethod
+    def _favorite_text(ctx, arg):
+        """从消息里取「动作 + 参数」：「/收藏 增加 123」→ '增加 123'。"""
+        text = (ctx.text or "").strip()
+        for prefix in ("/", "／"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        for cmd in ("收藏", "favorite", "我的收藏"):
+            if text.startswith(cmd):
+                text = text[len(cmd):].strip()
+                break
+        return text or (arg or "").strip()
+
+    @staticmethod
+    def _favorite_action(text):
+        """动作归一：add / del / export / ''（认不出）。"""
+        low = (text or "").strip()
+        if re.search(r"增加|添加|新增|加", low):
+            return "add"
+        if re.search(r"删除|移除|删", low):
+            return "del"
+        if re.search(r"导出|成绩|表格", low):
+            return "export"
+        return ""
+
+    def _fav_name(self, player, music_id):
+        try:
+            return player.library_names().get(str(music_id)) or "ID %s" % music_id
+        except Exception:  # noqa: BLE001
+            return "ID %s" % music_id
+
+    async def favorite(self, ctx: RequestContext, arg: str = ""):
+        if not self.allowed(ctx):
+            return
+        text = self._favorite_text(ctx, arg)
+        action = self._favorite_action(text)
+        player, err = await self._player(ctx)
+        if not player:
+            yield Text(err)
+            return
+        if action in ("add", "del"):
+            m = re.search(r"\d+", text)
+            if not m:
+                yield Text("用法：/收藏 增加 <曲目ID>　/收藏 删除 <曲目ID>　/收藏 导出")
+                return
+            music_id = m.group(0)
+            if action == "add":
+                async for item in self._favorite_add(player, music_id):
+                    yield item
+            else:
+                async for item in self._favorite_del(player, music_id):
+                    yield item
+            return
+        if action == "export":
+            async for item in self._favorite_export(player):
+                yield item
+            return
+        yield Text("用法：/收藏 增加 <曲目ID>　/收藏 删除 <曲目ID>　/收藏 导出")
+
+    async def _favorite_add(self, player, music_id):
+        # 加之前必须查账号视角：收藏接口自己不校验可见性，
+        # 不拦的话能把看不见的曲目（自制谱、未解锁、已下架）塞进收藏。
+        try:
+            visible = await asyncio.to_thread(player.visible_music_ids)
+        except Exception as e:  # noqa: BLE001
+            yield Text("拉取账号可见曲库失败：%s" % safe_error(e))
+            return
+        if not visible:
+            yield Text("拉取账号可见曲库失败，稍后再试。")
+            return
+        if str(music_id) not in visible:
+            yield Text("这首曲目不在该账号的可见曲库里（可能是自制谱、未解锁或已下架），不能加收藏。")
+            return
+        st, d = await asyncio.to_thread(player.add_favorite, music_id)
+        name = self._fav_name(player, music_id)
+        if st == 200:
+            yield Text("已加入收藏：%s" % name)
+        elif st == 400:
+            yield Text("这首曲目已经在收藏里了：%s" % name)
+        else:
+            yield Text("添加失败：%s" % safe_error(str(d)))
+
+    async def _favorite_del(self, player, music_id):
+        # 服务端对「删不存在的」也返回成功，先查一遍列表才能给出准话
+        try:
+            favs = await asyncio.to_thread(player.favorites)
+        except Exception as e:  # noqa: BLE001
+            yield Text("拉取收藏列表失败：%s" % safe_error(e))
+            return
+        if str(music_id) not in {x["musicId"] for x in favs}:
+            yield Text("这首曲目本来就不在收藏里：%s"
+                       % self._fav_name(player, music_id))
+            return
+        st, d = await asyncio.to_thread(player.del_favorite, music_id)
+        name = self._fav_name(player, music_id)
+        if st == 200:
+            yield Text("已从收藏移除：%s" % name)
+        elif st == 400:
+            yield Text("这首曲目本来就不在收藏里：%s" % name)
+        else:
+            yield Text("移除失败：%s" % safe_error(str(d)))
+
+    async def _favorite_export(self, player):
+        try:
+            favs = await asyncio.to_thread(player.favorites)
+        except Exception as e:  # noqa: BLE001
+            yield Text("拉取收藏列表失败：%s" % safe_error(e))
+            return
+        ids = [x["musicId"] for x in favs]
+        if not ids:
+            yield Text("收藏列表是空的，先用 /收藏 增加 <曲目ID> 加几首。")
+            return
+        yield Text("正在导出 %d 首收藏曲目的成绩，请稍候…" % len(ids))
+        out_dir = self._export_dir()
+        try:
+            path, n, name, role_id = await asyncio.to_thread(
+                export_scores, player, out_dir, "favorites", ids
+            )
+        except Exception as e:  # noqa: BLE001
+            yield Text("导出失败：%s" % safe_error(e))
+            return
+        self.logger.info("收藏导出：%s（角色 %s）%d 条 -> %s",
+                         name, role_id, n, path)
+        yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
+        yield File(str(path), Path(path).name)
 
     # ------------------------------------------------------------ 谱面推送
     def _export_dir(self, cfg=None) -> str:

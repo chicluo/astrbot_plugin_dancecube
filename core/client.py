@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 try:
@@ -172,16 +173,27 @@ class Api:
         self.uid = str(uid)
 
     def get(self, path, params=None, timeout=30):
+        return self._call("GET", path, params, timeout)
+
+    def post(self, path, params=None, timeout=30):
+        return self._call("POST", path, params, timeout)
+
+    def _call(self, method, path, params=None, timeout=30):
         url = BASE + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={
             "User-Agent": UA,
             "Authorization": "Bearer " + self.token,
-        })
+        }, method=method)
         try:
             with net.urlopen(req, timeout=timeout) as r:
-                return r.status, net.read_json_body(r)
+                # 收藏类接口成功时返回空体（204/200 + 0 字节），直接
+                # read_json_body 会抛 JSONDecodeError，进而被当成网络失败。
+                raw = r.read(net.MAX_API_BYTES + 1)
+                if not raw.strip():
+                    return r.status, {}
+                return r.status, json.loads(raw.decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             body = e.read(net.MAX_API_BYTES + 1).decode("utf-8", "replace")
             try:
@@ -270,6 +282,9 @@ class Player:
         self._lib_categories = None
         self._volumes = None
         self._info = None
+        self._lib_names = None
+        self._user_names = None
+        self._visible_ids = None
 
     def lib_lookup(self, music_id, level, old=None):
         """用曲库反查 (musicId, 定数) → MusicLevNew。
@@ -597,6 +612,146 @@ class Player:
         if pick is None:
             pick = d[-1]
         return pick.get("LevelGrade"), pick.get("LevelPoint")
+
+    def quanmin_seasons(self):
+        """天梯（全民星）赛季列表：每季一条 LevelPoint/LevelGrade。"""
+        st, d = self.api.get("/Dance/api/Match/GetQuanMinSeasons")
+        return d if isinstance(d, list) else []
+
+    def match_defines(self):
+        """对战模式定义：战队挑战赛 / 全民星对战 / 天梯赛（含可参与时间）。"""
+        st, d = self.api.get("/Dance/api/Match/GetMatchDefineListByUser")
+        return d if isinstance(d, list) else []
+
+    def matches(self, match_type=4, max_pages=25):
+        """对战记录。match_type：1=战队挑战赛，4=天梯赛。
+
+        接口每页按 pageSize 返回；200 条约 1MB（net 上限 2MB），
+        按 RecordCount 翻页直到拉完或触顶。
+        实测老玩家天梯能到 3000+ 条，上限留到 25 页（5000 条）。
+        """
+        out = []
+        page = 1
+        while page <= max_pages:
+            st, d = self.api.get(
+                "/Dance/api/Match/GetMatchListByUser",
+                {"matchType": int(match_type), "page": page, "pageSize": 200},
+            )
+            if st != 200 or not isinstance(d, dict):
+                break
+            chunk = d.get("List") or []
+            out.extend(chunk)
+            total = int(d.get("RecordCount") or 0)
+            if not chunk or len(out) >= total:
+                break
+            page += 1
+        return out
+
+    def library_names(self):
+        """{MusicID: 曲名}，对战记录里 SongName 恒为 null，只能靠曲库补。
+
+        对战曲目全是官谱（实测三模式与自制谱库零交集）。主曲库 + 补充表一起读：
+        段位考试谱、少数独占曲只在补充表里，只读主表会把它们当缺名。
+        """
+        if self._lib_names is None:
+            names = {}
+            try:
+                for s in self.music_library():
+                    mid = str(s.get("MusicID") or "")
+                    if mid:
+                        names[mid] = s.get("Name") or ""
+            except Exception:
+                pass
+            extra_path = None
+            if MUSIC_LIB_PATH:
+                extra_path = os.path.splitext(str(MUSIC_LIB_PATH))[0] + "_extra.json"
+            if extra_path and os.path.exists(extra_path):
+                try:
+                    raw = json.load(open(extra_path, encoding="utf-8"))
+                    for mid, ent in (raw or {}).items():
+                        if isinstance(ent, dict) and str(mid) not in names:
+                            names[str(mid)] = ent.get("name") or ""
+                except Exception:
+                    pass
+            self._lib_names = names
+        return self._lib_names
+
+    def user_names(self, uids, workers=4):
+        """批量查玩家昵称：{uid(str): name}。
+
+        没有批量接口，只能逐个 ``GetSimpleInfo``。战队赛一场一个对手，
+        150 局约 146 个不同 ID，串行近 20 秒，这里并发 8 路压到几秒。
+        **只取 UserName**——该接口同时返回 Phone 等隐私字段，一律丢弃。
+
+        结果缓存在内存里，同一次导出的多条记录不会重复查同一个对手。
+        """
+        if self._user_names is None:
+            self._user_names = {}
+        want = []
+        seen = set()
+        for u in uids or []:
+            key = str(u or "")
+            if not key or key == "0" or key in seen:
+                continue
+            seen.add(key)
+            if key not in self._user_names:
+                want.append(key)
+        if want:
+            def fetch(uid):
+                st, d = self.api.get("/Dance/api/User/GetSimpleInfo",
+                                     {"userId": uid}, timeout=12)
+                if st == 200 and isinstance(d, dict):
+                    return uid, (d.get("UserName") or "").strip()
+                return uid, ""
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for uid, name in pool.map(fetch, want):
+                    if name:
+                        self._user_names[uid] = name
+        return {str(u): self._user_names.get(str(u), "")
+                for u in (uids or []) if str(u or "")}
+
+    def visible_music_ids(self):
+        """账号视角可见的曲目 ID 集合（``GetValidMusicList``，约 950 首）。
+
+        这是「这个号能不能看到这首歌」的唯一依据：官谱和机台独占曲都在里面，
+        自制谱不在。加收藏前必须查它——收藏接口本身不校验可见性。
+        约 600KB，只拉一次，缓存在 Player 实例上。
+        """
+        if self._visible_ids is None:
+            ids = set()
+            st, d = self.api.get("/Dance/MusicData/GetValidMusicList", timeout=40)
+            if st == 200 and isinstance(d, list):
+                for s in d:
+                    if not isinstance(s, dict):
+                        continue
+                    mid = str(s.get("MusicID") or "")
+                    if mid:
+                        ids.add(mid)
+            self._visible_ids = ids
+        return self._visible_ids
+
+    def favorites(self):
+        """收藏列表：[{musicId, name}]，按接口顺序。"""
+        st, d = self.api.get("/Dance/api/User/GetMyFavoriteMusic")
+        out = []
+        for x in (d if isinstance(d, list) else []):
+            if not isinstance(x, dict):
+                continue
+            mid = str(x.get("MusicID") or "")
+            if mid:
+                out.append({"musicId": mid, "name": x.get("Name") or ""})
+        return out
+
+    def add_favorite(self, music_id):
+        """加收藏；返回 (状态码, 响应)。200 成功 / 400 已存在。"""
+        return self.api.post("/Dance/api/User/AddFavoriteMusic",
+                             {"musicId": str(music_id)})
+
+    def del_favorite(self, music_id):
+        """删收藏；返回 (状态码, 响应)。200 成功 / 400 本来就没有。"""
+        return self.api.post("/Dance/api/User/DelFavoriteMusic",
+                             {"musicId": str(music_id)})
 
     def best(self, n=15):
         """战力榜：浮点战力倒序 → 浮点 ACC 倒序 → 定数倒序 → 游玩时间倒序。

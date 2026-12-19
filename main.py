@@ -9,7 +9,8 @@
   /myrtap30    —— AP30 战力分析图
   /曲目        —— 曲库查询 / 官谱全表 / 自制谱全表
   /曲库补全    —— 批量探测缺时长/码率的自制谱（仅主控）；期间单曲查询会提示稍后再试
-  /导出成绩    —— 导出全部成绩为 xlsx
+  /导出成绩    —— 导出成绩为 xlsx；参数：官谱 / 自制谱 / 天梯[S5] / 全民星 / 战队
+  /收藏        —— 增加/删除 <曲目ID>（添加/移除同名）或导出收藏曲目的成绩表
   /舞立方退出  —— 清除当前 QQ 的 token
 
 业务逻辑全在 `core/service.py`，这一层只做「AstrBot 事件 ↔ RequestContext/Reply」
@@ -302,6 +303,13 @@ class DanceCube(star.Star):
     async def dc_xlsx(self, event: AstrMessageEvent, arg: str = ""):
         async for r in self._emit(
             event, self.service.export(self._ctx(event), arg)
+        ):
+            yield r
+
+    @filter.command("收藏", alias={"favorite", "我的收藏"})
+    async def dc_favorite(self, event: AstrMessageEvent, arg: str = ""):
+        async for r in self._emit(
+            event, self.service.favorite(self._ctx(event), arg)
         ):
             yield r
 

@@ -7,6 +7,7 @@
 import json
 import re
 import ssl
+import threading
 import urllib.parse
 import urllib.request
 
@@ -71,20 +72,24 @@ def ctx():
 # opener 缓存：建一次反复用，避免每个请求都重新组装 handler 链。
 # 缓存要跟 `_VERIFY` 绑定——只按「有没有缓存」判断的话，切换 insecure_tls
 # 之后仍旧命中旧 opener，context 会静默留在上一个状态。
-_opener_cache = None
-_opener_verified = None
+#
+# **必须按线程缓存**（2026-12-20 修）：OpenerDirector 不是线程安全的，
+# 并发 open 会互相踩 handler 状态，实测多线程批量查昵称时全部失败、
+# 串行调用却正常。线程池里的线程固定复用，每个线程建一个开销可忽略。
+_opener_tls = threading.local()
 
 
 def _opener():
-    """取（必要时重建）带白名单重定向校验的 opener。"""
-    global _opener_cache, _opener_verified
-    if _opener_cache is None or _opener_verified != _VERIFY:
-        _opener_cache = urllib.request.build_opener(
+    """取（必要时重建）带白名单重定向校验的 opener，每个线程一份。"""
+    op = getattr(_opener_tls, "opener", None)
+    if op is None or getattr(_opener_tls, "verify", None) != _VERIFY:
+        op = urllib.request.build_opener(
             _GuardedRedirectHandler,
             urllib.request.HTTPSHandler(context=ctx()),
         )
-        _opener_verified = _VERIFY
-    return _opener_cache
+        _opener_tls.opener = op
+        _opener_tls.verify = _VERIFY
+    return op
 
 
 def urlopen(req, timeout=30, context=None):

@@ -56,22 +56,49 @@ EXPORT_KINDS = {
     "all": "全部成绩",
     "official": "官谱成绩",
     "user": "自制谱成绩",
+    "favorites": "收藏成绩",
 }
 
+MATCH_KINDS = {
+    "ladder": ("天梯赛", 4),
+    "quanmin": ("全民星", 3),
+    "team": ("战队赛", 1),
+}
 
-def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all"):
+LADDER_HEADERS = [
+    "序号", "开始时间", "结束时间", "曲名", "MusicID", "赛季",
+    "结果", "天梯分变化", "结算后总分", "金币", "星券",
+]
+QUANMIN_HEADERS = [
+    "序号", "开始时间", "结束时间", "曲名", "MusicID", "赛季",
+    "名次", "分数变化", "赛季内累计", "金币", "星券",
+]
+TEAM_HEADERS = [
+    "序号", "开始时间", "结束时间", "曲名", "MusicID",
+    "分数", "对手", "对手ID", "金币", "星券",
+]
+
+
+def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all", only_ids=None):
     """生成 xlsx，返回 (路径, 行数, 玩家名, 角色ID)。
 
-    kind: all=全部 / official=只官谱 / user=只自制谱。文件名与 sheet 名按口径区分。
+    kind: all=全部 / official=只官谱 / user=只自制谱 / favorites=只收藏曲目。
+    only_ids: 指定曲目 ID 集合（收藏导出用），优先级高于 kind 过滤。
+    文件名与 sheet 名按口径区分。
     """
     if not out_dir or not str(out_dir).strip():
         raise RuntimeError("导出目录未指定")
     scores = player.scores() or []
-    if kind == "official":
+    if only_ids is not None:
+        want = {str(x) for x in only_ids}
+        scores = [s for s in scores if str(s.get("musicId")) in want]
+    elif kind == "official":
         scores = [s for s in scores if int(s.get("ownerType") or 0) == 1]
     elif kind == "user":
         scores = [s for s in scores if int(s.get("ownerType") or 0) != 1]
     if not scores:
+        if kind == "favorites":
+            raise RuntimeError("收藏里的曲目都没有成绩（可能还没玩过）")
         raise RuntimeError("没有可导出的成绩")
 
     label = EXPORT_KINDS.get(kind, EXPORT_KINDS["all"])
@@ -145,3 +172,202 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all"):
 
     wb.save(path)
     return path, len(rows), player_name, role_id
+
+
+def _points_by_season(records, season_points):
+    """每局结算后的总分，按赛季分别算。
+
+    接口只给单局变化（StarPointAdded），拿得到赛季总分（LevelPoint>0）就
+    从当前分往回减；拿不到的（S1~S3 这类老赛季接口返回 0）只能退化成
+    该赛季从 0 逐局累加，标注为「赛季内累计」而不是真实总分。
+    """
+    after = {}
+    by_season = {}
+    for r in records:
+        by_season.setdefault(r.get("MatchDefineID"), []).append(r)
+    for defid, rows in by_season.items():
+        total = int(season_points.get(defid) or 0)
+        if total > 0:
+            running = total
+            for r in reversed(rows):      # rows 已按时间正序
+                after[r.get("MatchID")] = running
+                running -= int(r.get("StarPointAdded") or 0)
+        else:
+            running = 0
+            for r in rows:
+                running += int(r.get("StarPointAdded") or 0)
+                after[r.get("MatchID")] = running
+    return after
+
+
+def _season_no(text):
+    """「S5」「天梯赛S5赛季」「5」→ '5'；取不出一律空串。"""
+    return "".join(ch for ch in str(text or "") if ch.isdigit())
+
+
+def export_matches(player, out_dir=DEFAULT_EXPORT_DIR, kind="ladder", season=None):
+    """导出对战记录 xlsx，返回 (路径, 行数, 玩家名, 角色ID)。
+
+    kind: ladder=天梯赛 / quanmin=全民星 / team=战队挑战赛。
+    天梯有赛季总分可倒推「结算后总分」；全民星没有赛季总分接口，
+    总分列退化为「导出范围内累计」；战队赛给分数与对手 ID。
+    season: 只导该赛季（如 'S5'），仅对天梯生效，None=全部赛季。
+    """
+    if not out_dir or not str(out_dir).strip():
+        raise RuntimeError("导出目录未指定")
+    label, match_type = MATCH_KINDS.get(kind, MATCH_KINDS["ladder"])
+    records = player.matches(match_type) or []
+    if not records:
+        raise RuntimeError("没有可导出的%s记录（该模式只有部分机台有）" % label)
+
+    info = player.info() or {}
+    player_name = info.get("UserName") or "舞立方玩家"
+    role_id = str(info.get("UserID") or player.uid or "unknown")
+    names = player.library_names() if hasattr(player, "library_names") else {}
+
+    seasons = {}
+    for s in (player.quanmin_seasons() or []):
+        try:
+            seasons[int(s.get("MatchDefineID") or 0)] = s
+        except (TypeError, ValueError):
+            continue
+
+    # 分赛季：天梯按 MatchName 里的编号匹配（「天梯赛S5赛季」→ 5）
+    want_no = _season_no(season) if season else ""
+    if want_no:
+        keep = {mid for mid, s in seasons.items()
+                if _season_no(s.get("MatchName")) == want_no}
+        records = [r for r in records if int(r.get("MatchDefineID") or 0) in keep]
+        if not records:
+            have = "、".join(sorted(
+                ("S" + _season_no(s.get("MatchName")))
+                for s in seasons.values() if _season_no(s.get("MatchName"))))
+            raise RuntimeError("没有 S%s 赛季的对战记录（已有：%s）"
+                               % (want_no, have or "无"))
+    records.sort(key=lambda r: str(r.get("BeginTime") or ""))
+
+    defines = {}
+    if kind == "quanmin" and hasattr(player, "match_defines"):
+        for d in (player.match_defines() or []):
+            try:
+                defines[int(d.get("MatchDefineID") or 0)] = d
+            except (TypeError, ValueError):
+                continue
+    spans = {}
+    if kind == "quanmin":
+        for r in records:
+            key = r.get("MatchDefineID")
+            day = str(r.get("BeginTime") or "")[:10]
+            if not day:
+                continue
+            lo, hi = spans.get(key, (day, day))
+            spans[key] = (min(lo, day), max(hi, day))
+
+    is_ladder = kind == "ladder"
+    is_ranked = kind in ("ladder", "quanmin")
+    if kind == "quanmin":
+        headers = QUANMIN_HEADERS
+    elif is_ladder:
+        headers = LADDER_HEADERS
+    else:
+        headers = TEAM_HEADERS
+    after = _points_by_season(
+        records, {k: v.get("LevelPoint") for k, v in seasons.items()})
+    # 战队赛对手昵称：接口不带，逐个查（并发），没有批量接口
+    rival_names = {}
+    if not is_ranked and hasattr(player, "user_names"):
+        try:
+            rival_names = player.user_names(
+                [r.get("BeChallengerID") for r in records]) or {}
+        except Exception:  # noqa: BLE001
+            rival_names = {}
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = label
+    ws.append(headers)
+
+    # 写表按时间倒序（最新在上），与 app 里「天梯赛对战」列表一致；
+    # after 的倒推仍用正序 records 算，别跟着反。
+    for i, r in enumerate(reversed(records), 2):
+        sid = str(r.get("SongID") or "")
+        base = [
+            "=SUBTOTAL(103,$B$2:B%d)" % i,
+            safe_cell(r.get("BeginTime") or ""),
+            safe_cell(r.get("EndTime") or ""),
+            safe_cell(names.get(sid) or "(已下架)"),
+            sid,
+        ]
+        if is_ranked:
+            meta = (seasons.get(r.get("MatchDefineID"))
+                    or defines.get(r.get("MatchDefineID")) or {})
+            rank = r.get("Rank")
+            if kind == "quanmin":
+                sp = spans.get(r.get("MatchDefineID"))
+                season_text = (meta.get("DateRange")
+                               or ("%s~%s" % sp if sp else "id=%s" % r.get("MatchDefineID")))
+                base += [
+                    safe_cell(season_text),
+                    rank,
+                    int(r.get("StarPointAdded") or 0),
+                    after.get(r.get("MatchID")),
+                    int(r.get("GoldAdded") or 0),
+                    int(r.get("StarCoinAdded") or 0),
+                ]
+            else:
+                season_text = meta.get("MatchName") or "S%s" % r.get("MatchDefineID")
+                result_text = "胜" if rank == 1 else ("负" if rank == 2 else "")
+                base += [
+                    safe_cell(season_text),
+                    result_text,
+                    int(r.get("StarPointAdded") or 0),
+                    after.get(r.get("MatchID")),
+                    int(r.get("GoldAdded") or 0),
+                    int(r.get("StarCoinAdded") or 0),
+                ]
+        else:
+            rid = str(r.get("BeChallengerID") or "")
+            base += [
+                int(r.get("Score") or 0),
+                safe_cell(rival_names.get(rid) or ""),
+                rid,
+                int(r.get("GoldAdded") or 0),
+                int(r.get("StarCoinAdded") or 0),
+            ]
+        ws.append(base)
+
+    for cell in ws[1]:
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = CENTER
+
+    numeric = {"序号", "定数", "ACC", "分数", "金币", "星券",
+               "天梯分变化", "分数变化", "结算后总分", "赛季内累计",
+               "名次", "MusicID", "对手ID"}
+    for col_idx, header in enumerate(headers, 1):
+        letter = get_column_letter(col_idx)
+        align = RIGHT if header in numeric else LEFT
+        for cell in ws[letter][1:]:
+            cell.alignment = align
+
+    if is_ranked:
+        delta_header = "分数变化" if kind == "quanmin" else "天梯分变化"
+        delta_col = get_column_letter(headers.index(delta_header) + 1)
+        for cell in ws[delta_col][1:]:
+            cell.number_format = "+0;-0;0"
+            if isinstance(cell.value, int) and cell.value:
+                cell.font = Font(color="C00000" if cell.value < 0 else "007A33", bold=True)
+
+    auto_widths(ws, headers, floors={"序号": max(6, len(str(len(records))) + 4)})
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    ws.row_dimensions[1].height = 22
+
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = "_S%s" % want_no if want_no else ""
+    path = os.path.join(
+        out_dir, "%s%s%s_%s.xlsx" % (safe_filename(role_id), label, suffix, stamp)
+    )
+    wb.save(path)
+    return path, len(records), player_name, role_id

@@ -1135,6 +1135,62 @@ class MusicLib:
         self.last_error = ""
         return self.learn_from_view(data)
 
+    def _detect_delisted(self, ranking_ids):
+        """刷新排行榜后，把「旧主库有、新排行榜没有」的曲目标成下架。
+
+        只在本地有旧快照时有效（首次刷新拿不到旧表就跳过）；早就下架、
+        从没进过缓存的老曲探不到，只能靠封面反推这类手动来源。
+        标记写进补充表（`delisted: true`），不删主库——旧缓存里保留它们
+        本来就是防排行榜残缺时丢数据的兜底。
+        """
+        if not ranking_ids:
+            return 0
+        old = self._official
+        if old is None:
+            try:
+                with open(self._official_path(), encoding="utf-8") as f:
+                    old = json.load(f)
+            except (OSError, ValueError):
+                old = []
+        gone = []
+        for song in old or []:
+            mid = str(song.get("MusicID") or "")
+            if mid and mid not in ranking_ids:
+                gone.append(song)
+        if not gone:
+            return 0
+        extra = self.load_extra()
+        added = 0
+        for song in gone:
+            mid = str(song.get("MusicID") or "")
+            ent = extra.get(mid)
+            if ent is None:
+                levels = []
+                for it in song.get("MusicItemList") or []:
+                    lv = int(it.get("MusicLevel") or 0)
+                    if not lv or lv == 20:
+                        continue
+                    levels.append({
+                        "level": lv,
+                        "levNew": int(it.get("MusicLevNew") or 0),
+                        "levOld": it.get("MusicLev") if it.get("MusicLev") is not None else -1,
+                        "combo": int(it.get("MusicCombo") or 0),
+                    })
+                extra[mid] = {
+                    "name": song.get("Name") or "",
+                    "levels": levels,
+                    "from": "下架检测",
+                    "delisted": True,
+                }
+                added += 1
+            elif not ent.get("delisted"):
+                ent["delisted"] = True
+                added += 1
+        if added:
+            self._extra = extra
+            self._save_extra()
+        return added
+
     def _merge_extra_into(self, records):
         """把补充表并进查询结果（只读，不改缓存文件）。
 
@@ -1200,9 +1256,11 @@ class MusicLib:
                 # 两种性质完全不同，标签必须分开：
                 #   补充曲目 —— 从账号视角拿的，**整个曲目**的难度和物量都是真的（6 档全）
                 #   补充谱面 —— 从成绩/最近游玩反推的，**只有打过的那一个难度**，其余难度未知
-                "tags": ["补充曲目"] if ent.get("from") == "账号视角" else ["补充谱面"],
+                "tags": (["下架曲"] if ent.get("delisted")
+                         else (["补充曲目"] if ent.get("from") == "账号视角" else ["补充谱面"])),
                 # 让上层知道这条记录覆盖了几个难度，方便提示「其余难度未知」
-                "extra_scope": "song" if ent.get("from") == "账号视角" else "chart",
+                "extra_scope": ("song" if (ent.get("from") == "账号视角"
+                                            or ent.get("from") == "下架检测") else "chart"),
                 "categoryNew": None,
             })
         return records
@@ -1430,6 +1488,12 @@ class MusicLib:
             self._fill_combo_from_union(songs)
         # 曲库视角按账号授权走，条数会跳（实测 940 / 1040 / 1042）。
         # 并集那条路条数只会稳步增长；排行榜那条是固定全量。
+        if ranking_ids:
+            # 覆盖 self._official 之前检测：旧主库有、新排行榜没有 = 下架
+            try:
+                self._detect_delisted(ranking_ids)
+            except Exception:  # noqa: BLE001
+                pass
         self._official = [_norm_official(x) for x in songs]
         errors = []
         if ranking_ids:
