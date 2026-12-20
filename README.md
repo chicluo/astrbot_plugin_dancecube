@@ -7,7 +7,7 @@
 **查分、曲库、成绩导出，一条指令搞定，还能推算战力。**
 
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-1f6feb)](https://polyformproject.org/licenses/noncommercial/1.0.0)
-[![Version](https://img.shields.io/badge/version-1.3.0-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
+[![Version](https://img.shields.io/badge/version-1.4.0-2ea043)](https://github.com/chicluo/astrbot_plugin_dancecube)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.9.2-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/QQ-aiocqhttp%20%7C%20qq__official-4f9cf9)]()
 [![AstrBot Market](https://img.shields.io/badge/AstrBot-%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA-6f42c1)](https://cloud.astrbot.app/plugin/chicluo/astrbot_plugin_dancecube)
@@ -25,13 +25,14 @@
 |---|---|
 | `/舞立方登录` | 扫码绑定舞立方账号 |
 | `/mydc` | 个人信息图（积分 / 全连率 / 排名 / 金币 / 天梯） |
-| `/myrt` | B15 + R15 战力分析图 |
-| `/myrtb30` / `/myrtb50` / `/myrtap30` | B30 / B50 / AP30 战力分析图 |
+| `/查看 <对方ID>` | 查看他人信息图（复用 `/mydc` 模板）；看不到的字段显示「已隐藏」；查自己的 ID 等同 `/mydc`。查询他人按会话开关，默认关闭：`/查看 开`（群聊仅主控可开，私聊自己可开）/ `/查看 关` / `/查看 状态` |
+| `/myrt` | B15 + R15 战力分析图（追加对方 ID 时提示 R15 不可用，建议查 B30） |
+| `/myrtb30` / `/myrtb50` / `/myrtap30` | B30 / B50 / AP30 战力分析图；末尾加 `<对方ID>` 可生成他人图（对方隐藏则拒绝） |
 | `/myrtr12` | R12 滚动池推算图：列出池内 12 条成绩、轮动规则，并给出预测总战力与官方值的差（BETA） |
 | `/曲目 <曲名或ID>` | 曲库查询：音乐ID / 定数 / 物量 / 时长 / 比特率（简繁互搜） |
 | `/曲目 官谱全表` | 导出官谱全表 xlsx（每个谱面一行） |
 | `/曲目 自制谱全表` | 导出自制谱全表 xlsx（每个商品一行，含时长与码率） |
-| `/导出成绩 [官谱\|自制谱\|天梯\|天梯S5\|全民星\|战队]` | 导出成绩为 xlsx；带范围时只导对应来源。天梯可加分赛季（`天梯S5`），含逐局分数变化与结算后总分；全民星含分数变化；战队含分数与对手 ID |
+| `/导出成绩 [官谱\|自制谱\|天梯\|天梯S5\|全民星\|战队] [对方ID]` | 导出成绩为 xlsx；带范围时只导对应来源。天梯可加分赛季（`天梯S5`），含逐局分数变化与结算后总分；全民星含分数变化；战队含分数与对手 ID。末尾加对方 ID 可导出他人成绩（对方隐藏时拒绝） |
 | `/收藏 增加\|添加 <曲目ID>` | 加进游戏内收藏；先查账号可见曲库，看不见的（自制谱/未解锁/已下架）直接拒绝 |
 | `/收藏 删除\|移除 <曲目ID>` | 从游戏内收藏移除 |
 | `/收藏 导出` | 导出收藏曲目的成绩表，格式与 `/导出成绩` 一致 |
@@ -101,8 +102,9 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 - 同一用户 30 秒内只处理一次请求（登录单独 10 秒冷却、单独计时，扫码成功后立刻查询不会被拦）。
 - 成绩导出目录必须存在，否则导出失败。
 - **HTTPS 默认校验证书**。只有确实撞上官方证书链问题的老环境，才建议打开 `insecure_tls`——打开后 token 可能被同一网络里的中间人截获，启动日志会警告。
-- 曲风统一取 `MusicCategoryNew`：`1 国语 / 3 韩文 / 4 欧美 / 6 其他`，导出成绩与官谱全表口径一致；自制谱不在曲库里，曲风显示 `-`。
+- 曲风统一取 `MusicCategoryNew`：`1 国语 / 2 粤语 / 3 韩文 / 4 欧美 / 6 其他`；官谱、自制谱都有，补充表里未回填的段位/下架曲留空。
 - `/曲目` 是强制指令，不会被自然语言触发。
+- **查询他人按每个群/私聊单独开关，默认关闭**（`/查看 开|关|状态`）：群聊只有主控能开关，私聊自己就能开关；没开时带对方 ID 的 `/查看`、`/导出成绩`、`/myrtb30|b50|ap30` 都会提示未开启，不影响查自己。状态存在 `plugin_data/astrbot_plugin_dancecube/other_query.json`。
 - 曲库全表生成后会缓存在 `plugin_data/astrbot_plugin_dancecube/tmp/catalog/`，`catalog_ttl_minutes` 内再有人要就直接重发上次的文件，不重新拉库。
 - **群文件容量查不了**：QQ 官方机器人 API 只有群信息（`/v2/groups/{group_openid}/info`）和群聊富媒体上传（`/v2/groups/{group_openid}/files`），没有群文件列表或容量接口；机器人发的文件走聊天富媒体、不落群文件空间，所以群文件满不会导致发送失败。发送失败时插件会把常见原因（超 200MB、限流、凭证过期）翻成人话提示。
 - 插件自带一份曲库快照（`data/*.json`，约 4.3 MB），首次部署时自动复制到 `plugin_data`，不用等全量拉取；数据过期后会在 24 小时内自动刷新。
@@ -114,9 +116,9 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-20）：
 
-- 7,552 次请求
-- Token 合计约 **27.43 亿**（自费 16.87 亿 ／ 免费线路 10.56 亿）
-- 约 **¥50.52**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 7,812 次请求
+- Token 合计约 **28.37 亿**（自费 17.81 亿 ／ 免费线路 10.56 亿）
+- 约 **¥53.53**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
 - 口径：先用 `tool/call` 里出现的项目路径判断每一轮属于哪个项目，再按 `model/selection` 挑出自费线路计费；modelscope、trae 等免费线路的 token 不折算成钱
 
 ## 许可证

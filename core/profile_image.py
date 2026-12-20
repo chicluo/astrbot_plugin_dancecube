@@ -51,6 +51,15 @@ def _ladder_name(grade):
     return "-"
 
 
+def _short_season(name):
+    """「天梯赛S5赛季」→ 'S5'；「娱乐赛季2」→ '2'；取不到数字返回空串。"""
+    s = str(name or "")
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if not digits:
+        return ""
+    return ("S" if ("S" in s or "s" in s) else "") + digits
+
+
 def _item_by_type(items, item_type, default="-"):
     """按 ItemType 取 ReplyTextItem。
 
@@ -101,39 +110,77 @@ def _card(d, y, h, title, sub=""):
     return y + h
 
 
-def draw_grade_stats(d, y, played):
-    """评级分布，一排 5 框：AP / FC / SSS / SS / S。
+def draw_grade_stats(d, y, played, missing="已隐藏"):
+    """评级分布，一排 5 框：AP / SSS(不含AP) / SS / S / FC。
 
     AP 和 FC 是「是否满分/全连」的维度，SSS/SS/S 是完成度维度，两者并列；
     A 及以下不单独占格（统计意义不大），想看细的用 /myrtap30。
+    played=None 时整排写 missing（他人隐私「已隐藏」/ 接口不可用「不可用」）。
     """
+    if played is None:
+        draw_stats(d, y, [(n, missing) for n in
+                          ("AP", "SSS(不含AP)", "SS", "S", "FC")])
+        return y + 84
     gc = _grade_counts(played)
     no = sum(1 for s in played if int(s.get("ownerType") or 0) == 1 and s.get("grade") == "FC")
     nu = sum(1 for s in played if int(s.get("ownerType") or 0) != 1 and s.get("grade") == "FC")
     boxes = [
         ("AP", _fmt_pair(gc["AP"])),
-        ("FC", _fmt_pair((no, nu))),
-        ("SSS", _fmt_pair(gc["SSS"])),
+        ("SSS(不含AP)", _fmt_pair(gc["SSS"])),
         ("SS", _fmt_pair(gc["SS"])),
         ("S", _fmt_pair(gc["S"])),
+        ("FC", _fmt_pair((no, nu))),
     ]
     draw_stats(d, y, boxes)
     return y + 84
 
 
 def build_info(player, catalog_total=None):
-    """生成个人信息卡片（PIL.Image）。"""
-    info = player.info()
-    acc = player.account() or {}
-    raw_items = player.stats_items() or []
-    items_list = [i for i in raw_items if isinstance(i, dict)]
-    hist = player.history() or []
-    try:
-        grade, point = player.ladder()
-    except Exception:  # noqa: BLE001
-        grade, point = None, None
+    """生成个人信息卡片（PIL.Image）。
 
-    played = player.scores() or []
+    player 可以是本账号的 Player，也可以是 /查看 用的他人适配器（OtherPlayer）。
+    看不到的原因分两种：接口只认本人 → 「不可用」；对方设了隐私 → 「已隐藏」。
+    """
+    info = player.info() or {}
+    acc = player.account()               # None = 不可用（接口只给本人）
+    raw_items = player.stats_items()     # None = 不可用
+    items_list = [i for i in (raw_items or []) if isinstance(i, dict)]
+    hist = player.history()              # None = 不可用
+    try:
+        ladder = player.ladder()
+    except Exception:  # noqa: BLE001
+        ladder = None
+    grade, point = ladder if ladder is not None else (None, None)
+
+    played = player.scores()             # None = 隐私「已隐藏」/ 接口失败「不可用」
+    hidden = "已隐藏"
+    unavailable = "不可用"
+    private = bool(info.get("IsPrivate"))
+    other_view = bool(getattr(player, "other_view", False))
+    # 资料字段只有隐私账号才会缺，其余缺失按接口不可用处理
+    info_missing = hidden if private else unavailable
+
+    # 他人视图的替代口径（OtherPlayer 才有；自己直接走 ReplyTextItem/GetQuanMinSeasons）
+    def _opt_text(name):
+        fn = getattr(player, name, None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            return None
+
+    ladder_point_text = _opt_text("ladder_point_text")
+    team_win_text = _opt_text("team_win_text")
+    passed_text = _opt_text("passed_text")
+    season_short = ""
+    season_fn = getattr(player, "ladder_season_name", None)
+    if callable(season_fn):
+        try:
+            season_short = _short_season(season_fn())
+        except Exception:  # noqa: BLE001
+            season_short = ""
+    season_tag = "(%s)" % season_short if season_short else ""
 
     stat_h = 84
     gap = 16
@@ -153,27 +200,49 @@ def build_info(player, catalog_total=None):
     draw_stats(
         d, y1,
         [
-            ("积分", fmt_int(info.get("MusicScore"))),
-            ("全连率", "%.2f%%" % (float(info.get("ComboPercent") or 0) / 100)),
-            ("全国排名", fmt_int(info.get("RankNation"))),
-            ("金币", fmt_int(acc.get("Gold"))),
+            ("积分", info_missing if info.get("MusicScore") is None
+             else fmt_int(info.get("MusicScore"))),
+            ("全连率", info_missing if info.get("ComboPercent") is None
+             else "%.2f%%" % (float(info.get("ComboPercent") or 0) / 100)),
+            ("全国排名", info_missing if info.get("RankNation") is None
+             else fmt_int(info.get("RankNation"))),
+            ("金币", unavailable if acc is None else fmt_int(acc.get("Gold"))),
             # ReplyTextItemID=5 是官方「游玩次数」的固定项，接口只给 ID + 数值
-            ("游玩次数", _item_by_type(items_list, 5)),
+            ("游玩次数", unavailable if raw_items is None
+             else _item_by_type(items_list, 5)),
         ],
     )
     draw_stats(
         d, y2,
         [
-            ("天梯段位", _ladder_name(grade)),
-            ("天梯分", fmt_int(point) if point is not None else "-"),
-            ("拼机胜率", _rate_text(items_list, 13)),
-            ("战队赛胜率", _rate_text(items_list, 9)),
-            ("通过歌曲", _item_by_type(items_list, 6)),
+            ("天梯段位" + season_tag,
+             unavailable if ladder is None else _ladder_name(grade)),
+            ("天梯分" + season_tag, ladder_point_text if ladder_point_text is not None
+             else (info_missing if other_view
+                   else (unavailable if ladder is None
+                         else (fmt_int(point) if point is not None else "-")))),
+            ("拼机胜率", unavailable if raw_items is None
+             else _rate_text(items_list, 13)),
+            ("战队赛胜率", team_win_text if team_win_text is not None
+             else (info_missing if other_view
+                   else (unavailable if raw_items is None
+                         else _rate_text(items_list, 9)))),
+            ("通过歌曲", passed_text if passed_text is not None
+             else (info_missing if other_view
+                   else (unavailable if raw_items is None
+                         else _item_by_type(items_list, 6)))),
         ],
     )
 
-    draw_grade_stats(d, y3, played)
-    draw_history(d, y5, hist_h, hist)
+    draw_grade_stats(d, y3, played,
+                     hidden if private else unavailable)
+    if hist is None:
+        rounded(d, (M, y5, W - M, y5 + hist_h), 20, (255, 255, 255, 16))
+        text(d, (M + 22, y5 + 16), "战力变化", font=font(F_BOLD, 25))
+        text(d, (W // 2, y5 + hist_h // 2), unavailable,
+             font=font(F_LIGHT, 22), fill=C_DIM, anchor="mm")
+    else:
+        draw_history(d, y5, hist_h, hist)
 
     draw_footer(d, H)
     return Image.alpha_composite(img.convert("RGBA"), ov).convert("RGB")

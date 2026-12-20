@@ -34,6 +34,7 @@ from .export import EXPORT_KINDS, MATCH_KINDS, export_matches, export_scores
 from .image_r12 import build_r12
 from .profile_image import build_info
 from .push import PushStore
+from .switches import ToggleStore
 from .r12 import R12Store, b15_for_rating, b15_sum_of, valid_item
 from .safe import safe_error
 
@@ -343,6 +344,9 @@ class DanceCubeService:
         self._token_warned: set[str] = set()
         self._sched_task = None
         self._push = PushStore(str(self.data_dir / "push_targets.json"), logger=self.logger)
+        # 「查询他人」开关：按会话（群/私聊）独立，/查看 开|关|状态 管理
+        self._view_store = ToggleStore(str(self.data_dir / "other_query.json"),
+                                       logger=self.logger)
         self._r12 = None
         # 后台任务句柄（自制谱补刷等），持有强引用防止被 GC 提前回收
         self._bg_tasks: set[asyncio.Task] = set()
@@ -430,6 +434,16 @@ class DanceCubeService:
         if not bound:
             return True
         return (ctx.origin or "").startswith(bound + ":")
+
+    def other_query_allowed(self, ctx):
+        """当前会话是否开启了查询他人（每个群/私聊独立）。"""
+        return self._view_store.is_enabled(ctx.origin)
+
+    @staticmethod
+    def _other_query_hint(ctx):
+        if ctx.is_group:
+            return "当前会话未开启查询他人，主控可用「/查看 开」开启。"
+        return "当前会话未开启查询他人，发「/查看 开」开启。"
 
     def allowed(self, ctx: RequestContext) -> bool:
         if not self._platform_ok(ctx):
@@ -697,13 +711,114 @@ class DanceCubeService:
         except Exception as e:  # noqa: BLE001
             yield Text("查询失败：%s" % safe_error(e))
 
-    async def ratio(self, ctx: RequestContext, mode: str):
+    async def view(self, ctx: RequestContext, arg: str = ""):
+        """查看他人信息（/查看 <对方ID>）；/查看 开|关|状态 管理当前会话开关。
+
+        能拿到的公开资料/成绩正常显示；金币、统计项、天梯分、历史曲线
+        这些只能查自己的接口拿不到，图上写「已隐藏」。
+        """
         if not self.allowed(ctx):
+            return
+        target = (arg or "").strip()
+        if not target:
+            full = (ctx.text or "").strip()
+            for prefix in ("/", "／"):
+                if full.startswith(prefix):
+                    full = full[len(prefix):]
+                    break
+            for cmd in ("查看", "查看信息"):
+                if full.startswith(cmd):
+                    target = full[len(cmd):].strip()
+                    break
+        target = target.strip()
+        low = target.lower()
+        group = bool(ctx.is_group)
+        where = "本群" if group else "你"
+        if low in ("开", "on", "开启", "打开"):
+            if group and not self._is_owner(ctx):
+                yield Text("只有主控可以给本群开启查询他人；私聊里可以直接开。")
+                return
+            if not ctx.origin:
+                yield Text("拿不到会话标识，开启失败。")
+                return
+            self._view_store.set_enabled(ctx.origin, True)
+            yield Text("%s已开启查询他人。" % where)
+            return
+        if low in ("关", "off", "关闭"):
+            if group and not self._is_owner(ctx):
+                yield Text("只有主控可以关闭本群的查询他人；私聊里可以直接关。")
+                return
+            if not ctx.origin:
+                yield Text("拿不到会话标识，操作失败。")
+                return
+            if self._view_store.set_enabled(ctx.origin, False):
+                yield Text("已关闭查询他人。")
+            else:
+                yield Text("这里本来就没开查询他人。")
+            return
+        if low in ("状态", "status"):
+            if self.other_query_allowed(ctx):
+                yield Text("%s已开启查询他人。" % where)
+            else:
+                hint = ("主控可用「/查看 开」开启。" if group
+                        else "发「/查看 开」就能开。")
+                yield Text("%s未开启查询他人。%s" % (where, hint))
+            return
+        if not target:
+            yield Text("用法：/查看 <对方ID>（/查看 开|关|状态 管理本会话开关）")
+            return
+        target = target.lstrip("#＃").strip()
+        if not target.isdigit():
+            yield Text("用法：/查看 <对方ID>（/查看 开|关|状态 管理本会话开关）")
+            return
+        # 查自己：直接走 /mydc 的完整卡片（不受“查询他人”开关限制）
+        tok = self.load_token(ctx.user_id)
+        if tok and str(tok.get("userId") or "") == target:
+            async for reply in self.info_card(ctx):
+                yield reply
+            return
+        if not self.other_query_allowed(ctx):
+            yield Text(self._other_query_hint(ctx))
             return
         player, err = await self._player(ctx)
         if not player:
             yield Text(err)
             return
+        try:
+            other = dc_client.OtherPlayer(player.api, target)
+            info = await asyncio.to_thread(other.info)
+            if not info.get("UserID"):
+                yield Text("没有找到 ID 为 %s 的玩家。" % target)
+                return
+            path = await self._render(other, "info", ctx.user_id)
+            yield Image(str(path))
+        except Exception as e:  # noqa: BLE001
+            yield Text("查询失败：%s" % safe_error(e))
+
+    async def ratio(self, ctx: RequestContext, mode: str):
+        if not self.allowed(ctx):
+            return
+        target = self._export_target(ctx, "")
+        if target and not self.other_query_allowed(ctx):
+            yield Text(self._other_query_hint(ctx))
+            return
+        if target and mode in ("both", "r12"):
+            yield Text("r15不可用，建议查询b30。")
+            return
+        player, err = await self._player(ctx)
+        if not player:
+            yield Text(err)
+            return
+        if target:
+            other = dc_client.TargetPlayer(player.api.token, target)
+            info = await asyncio.to_thread(other.info)
+            if info.get("IsPrivate"):
+                yield Text("生成失败，该玩家已隐藏。")
+                return
+            if not info.get("UserID"):
+                yield Text("生成失败，没有找到 ID 为 %s 的玩家。" % target)
+                return
+            player = other
         try:
             if mode == "r12":
                 store = self._r12_store()
@@ -733,7 +848,9 @@ class DanceCubeService:
                 yield Image(str(out))
                 return
             path = await self._render(player, mode, ctx.user_id)
-            await asyncio.to_thread(self._snapshot_ratio, player, mode)
+            if not target:
+                # 别人的号不写战力快照
+                await asyncio.to_thread(self._snapshot_ratio, player, mode)
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
             yield Text("生成战力分析图失败：%s" % safe_error(e))
@@ -1240,11 +1357,22 @@ class DanceCubeService:
         m = re.search(r"天梯\s*(\d{1,2})(?!\d)", text)
         return "S" + m.group(1) if m else ""
 
+    @staticmethod
+    def _export_target(ctx, arg):
+        """从消息里取对方 ID：独立的 >=5 位数字（赛季 S5 这类不算）。"""
+        text = "%s %s" % (ctx.text or "", arg or "")
+        hits = re.findall(r"(?<![0-9A-Za-z])(\d{5,})(?![0-9])", text)
+        return hits[-1] if hits else ""
+
     async def export(self, ctx: RequestContext, arg: str = ""):
         if not self.allowed(ctx):
             return
         kind = self._export_kind(ctx, arg)
         season = self._export_season(ctx, arg) if kind == "ladder" else ""
+        target = self._export_target(ctx, arg)
+        if target and not self.other_query_allowed(ctx):
+            yield Text(self._other_query_hint(ctx))
+            return
         if kind in MATCH_KINDS:
             label, _t = MATCH_KINDS[kind]
         else:
@@ -1260,23 +1388,39 @@ class DanceCubeService:
         async with self._export_sem:
             self._export_running += 1
             try:
-                async for item in self._export_run(ctx, kind, season, label):
+                async for item in self._export_run(ctx, kind, season, label, target):
                     yield item
             finally:
                 self._export_running -= 1
 
-    async def _export_run(self, ctx, kind, season, label):
+    async def _export_run(self, ctx, kind, season, label, target=""):
         """真正干活的部分，已经拿到并发名额。"""
         player, err = await self._player(ctx)
         if not player:
             yield Text(err)
             return
-        yield Text("正在拉取%s并生成 xlsx，请稍候…" % label)
+        if target:
+            other = dc_client.TargetPlayer(player.api.token, target)
+            try:
+                info = await asyncio.to_thread(other.info)
+            except Exception as e:  # noqa: BLE001
+                yield Text("导出失败：%s" % safe_error(e))
+                return
+            if info.get("IsPrivate"):
+                yield Text("导出失败，该玩家已隐藏。")
+                return
+            if not info.get("UserID"):
+                yield Text("导出失败，没有找到 ID 为 %s 的玩家。" % target)
+                return
+            player = other
+            yield Text("正在拉取玩家 %s 的%s并生成 xlsx，请稍候…" % (target, label))
+        else:
+            yield Text("正在拉取%s并生成 xlsx，请稍候…" % label)
         out_dir = self._export_dir()
         try:
             if kind in MATCH_KINDS:
                 path, n, name, role_id = await asyncio.to_thread(
-                    export_matches, player, out_dir, kind, season
+                    export_matches, player, out_dir, kind, season, bool(target)
                 )
             else:
                 path, n, name, role_id = await asyncio.to_thread(
@@ -1286,6 +1430,11 @@ class DanceCubeService:
             yield Text("导出失败：%s" % safe_error(e))
             return
         self.logger.info("成绩导出：%s（角色 %s，%s）%d 条 -> %s", name, role_id, label, n, path)
+        if target:
+            # 别人的号：不往补充表里登记、也不写战力快照
+            yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
+            yield File(str(path), Path(path).name)
+            return
         if kind in MATCH_KINDS:
             # 顺手扫一遍这个号的成绩/最近游玩，把段位曲、下架曲补进补充表；
             # 后台线程跑，不阻塞本次导出（下次导出就能用上新补的曲名）。

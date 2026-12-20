@@ -25,13 +25,13 @@ RIGHT = Alignment(horizontal="right", vertical="center")
 
 OFFICIAL_HEADERS = ["音乐ID", "曲名", "曲风", "时长", "难度", "定数", "物量"]
 
-# 曲风：MusicCategoryNew 1 国语 / 3 韩文 / 4 欧美 / 6 其他
-GENRE_NAMES = {1: "国语", 3: "韩文", 4: "欧美", 6: "其他"}
+# 曲风：MusicCategoryNew 1 国语 / 2 粤语 / 3 韩文 / 4 欧美 / 6 其他
+GENRE_NAMES = {1: "国语", 2: "粤语", 3: "韩文", 4: "欧美", 6: "其他"}
 
 # 官谱排序辅键：定数相同按 高 → 中 → 初 → 秀 → S+
 TAG_ORDER = {"[高]": 0, "[中]": 1, "[初]": 2, "[秀]": 3, "[S+]": 4}
 USER_HEADERS = [
-    "音乐ID", "曲名", "时长", "码率", "作者ID", "作者", "标签", "价格(金币)", "点赞", "异常",
+    "音乐ID", "曲名", "曲风", "时长", "码率", "作者ID", "作者", "标签", "价格(金币)", "点赞", "异常",
     "难度1", "定数1", "物量1", "难度2", "定数2", "物量2", "难度3", "定数3", "物量3",
     "show+难度", "show+定数",
 ]
@@ -195,9 +195,11 @@ def build_user(lib, path):
         classic.sort(key=lambda x: (x.get("order", 9), x.get("levNew") or 0))
         while len(classic) < 3:
             classic.append(None)
+        genre = GENRE_NAMES.get(_int(r.get("categoryNew"), None), "")
         row = [
             r.get("musicId"),
             safe_cell(r.get("name") or ""),
+            genre,
             mmss(r.get("duration")),
             r.get("kbps") if r.get("kbps") is not None else "",
             r.get("ownerId") or "",

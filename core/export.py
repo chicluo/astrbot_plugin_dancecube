@@ -1,7 +1,7 @@
 """把舞立方全部成绩导出成 xlsx（自适应列宽）。
 
 文件名固定为「<角色ID>全部成绩.xlsx」，保存到管理员本机目录。
-列：序号 / 曲名 / MusicID / 定数 / 难度 / 曲风 / ACC / 分数 / Miss / Combo / 战力 / 评级 / 游玩时间 / 来源
+列：序号 / 曲名 / MusicID / 定数 / 难度 / 曲风 / ACC / 分数 / Miss / Combo / 战力 / 评级 / 游玩时间 / 来源 / 排名
 """
 import os
 import re
@@ -19,7 +19,7 @@ DEFAULT_EXPORT_DIR = ""
 
 HEADERS = [
     "序号", "曲名", "MusicID", "定数", "难度", "曲风", "ACC",
-    "分数", "Miss", "Combo", "战力", "评级", "游玩时间", "来源",
+    "分数", "Miss", "Combo", "战力", "评级", "游玩时间", "来源", "排名",
 ]
 
 HEADER_FILL = PatternFill("solid", fgColor="1F3B4D")
@@ -132,6 +132,7 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all", only_ids=None)
             safe_cell(s.get("grade") or ""),
             safe_cell(s.get("time") or ""),
             "官谱" if int(s.get("ownerType") or 0) == 1 else "自制谱",
+            s.get("ranking"),
         ])
 
     # 表头样式
@@ -141,7 +142,7 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all", only_ids=None)
         cell.alignment = CENTER
 
     # 列格式
-    numeric_cols = {"序号", "定数", "ACC", "分数", "Miss", "Combo", "战力"}
+    numeric_cols = {"序号", "定数", "ACC", "分数", "Miss", "Combo", "战力", "排名"}
     for col_idx, header in enumerate(HEADERS, 1):
         letter = get_column_letter(col_idx)
         if header in numeric_cols:
@@ -205,13 +206,16 @@ def _season_no(text):
     return "".join(ch for ch in str(text or "") if ch.isdigit())
 
 
-def export_matches(player, out_dir=DEFAULT_EXPORT_DIR, kind="ladder", season=None):
+def export_matches(player, out_dir=DEFAULT_EXPORT_DIR, kind="ladder", season=None,
+                   target=False):
     """导出对战记录 xlsx，返回 (路径, 行数, 玩家名, 角色ID)。
 
     kind: ladder=天梯赛 / quanmin=全民星 / team=战队挑战赛。
     天梯有赛季总分可倒推「结算后总分」；全民星没有赛季总分接口，
     总分列退化为「导出范围内累计」；战队赛给分数与对手 ID。
     season: 只导该赛季（如 'S5'），仅对天梯生效，None=全部赛季。
+    target=True：导出的是别人。对方赛季总分接口拿不到（GetQuanMinSeasons
+    只认登录账号），天梯的「结算后总分」列改标「赛季内累计」。
     """
     if not out_dir or not str(out_dir).strip():
         raise RuntimeError("导出目录未指定")
@@ -268,11 +272,13 @@ def export_matches(player, out_dir=DEFAULT_EXPORT_DIR, kind="ladder", season=Non
     if kind == "quanmin":
         headers = QUANMIN_HEADERS
     elif is_ladder:
-        headers = LADDER_HEADERS
+        headers = ([("赛季内累计" if h == "结算后总分" else h) for h in LADDER_HEADERS]
+                   if target else LADDER_HEADERS)
     else:
         headers = TEAM_HEADERS
-    after = _points_by_season(
-        records, {k: v.get("LevelPoint") for k, v in seasons.items()})
+    season_points = {} if target else {
+        k: v.get("LevelPoint") for k, v in seasons.items()}
+    after = _points_by_season(records, season_points)
     # 战队赛对手昵称：接口不带，逐个查（并发），没有批量接口
     rival_names = {}
     if not is_ranked and hasattr(player, "user_names"):

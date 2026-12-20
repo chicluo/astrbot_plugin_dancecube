@@ -228,13 +228,24 @@ def draw_header(img, d, info):
     meta = ["ID " + fmt_int(info.get("UserID"))]
     if info.get("CityName"):
         meta.append(info["CityName"])
+    elif info.get("IsPrivate"):
+        meta.append("地区 已隐藏")
     if info.get("TeamName"):
         meta.append("战队 " + info["TeamName"])
+    elif info.get("IsPrivate"):
+        meta.append("战队 已隐藏")
     text(d, (tx, 104), " · ".join(meta), font(F_LIGHT, 21), fill=C_MUTED)
 
-    ratio = int(info.get("LvRatio") or 0)
-    ratio_font = font(F_BOLD, 82)
-    text(d, (W - M, 44), str(ratio), font=ratio_font, fill=C_ACCENT, anchor="ra")
+    if info.get("LvRatio") is None:
+        # 对方设了隐私时 GetInfo 里没有 LvRatio（只剩昵称/头像/ID）；
+        # 非隐私却缺就是数据不可用
+        text(d, (W - M, 58), "已隐藏" if info.get("IsPrivate") else "不可用",
+             font=font(F_BOLD, 48), fill=C_MUTED, anchor="ra")
+    else:
+        ratio = int(info.get("LvRatio") or 0)
+        ratio_font = font(F_BOLD, 82)
+        text(d, (W - M, 44), str(ratio), font=ratio_font,
+             fill=C_ACCENT, anchor="ra")
     text(d, (W - M, 136), "LVRATIO", font(F_REG, 17), fill=C_DIM, anchor="ra")
 
 
@@ -537,8 +548,10 @@ def item_by_type(items, item_type, default="-"):
 
 def build(player, mode="b15", lv=12):
     info = player.info()
-    raw_items = [i for i in (player.stats_items() or []) if isinstance(i, dict)]
-    hist = player.history() or []
+    other_view = bool(getattr(player, "other_view", False))
+    raw_items = None if other_view else [
+        i for i in (player.stats_items() or []) if isinstance(i, dict)]
+    hist = None if other_view else (player.history() or [])
 
     if mode == "level":
         return build_level(player, lv)
@@ -602,12 +615,24 @@ def build(player, mode="b15", lv=12):
     d = ImageDraw.Draw(ov)
 
     draw_header(img, d, info)
+    passed_text = None
+    if other_view:
+        fn = getattr(player, "passed_text", None)
+        if callable(fn):
+            try:
+                passed_text = fn()
+            except Exception:  # noqa: BLE001
+                passed_text = None
+    unavailable = "不可用"
     draw_stats(d, 196, [
         ("积分", fmt_int(info.get("MusicScore"))),
         ("全国排名", fmt_int(info.get("RankNation"))),
         ("全连率", "%.2f%%" % (float(info.get("ComboPercent") or 0) / 100)),
-        ("游玩次数", item_by_type(raw_items, 5)),
-        ("通过歌曲", item_by_type(raw_items, 6)),
+        ("游玩次数", unavailable if raw_items is None
+         else item_by_type(raw_items, 5)),
+        ("通过歌曲", passed_text if passed_text is not None
+         else (unavailable if raw_items is None
+               else item_by_type(raw_items, 6))),
     ])
 
     yy = 300
@@ -615,7 +640,13 @@ def build(player, mode="b15", lv=12):
         draw_section(d, yy, title, sub, songs, rh, top, note=DISCLAIMER)
         yy += 66 + len(songs) * rh + 14 + (20 if mode == "both" else 0)
 
-    draw_history(d, hist_y, hist_h, hist)
+    if hist is None:
+        rounded(d, (M, hist_y, W - M, hist_y + hist_h), 20, (255, 255, 255, 16))
+        text(d, (M + 22, hist_y + 16), "战力变化", font=font(F_BOLD, 25))
+        text(d, (W // 2, hist_y + hist_h // 2), unavailable,
+             font=font(F_LIGHT, 22), fill=C_DIM, anchor="mm")
+    else:
+        draw_history(d, hist_y, hist_h, hist)
 
     if mode == "both":
         extra = ""

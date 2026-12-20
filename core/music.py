@@ -101,6 +101,9 @@ RANKING_GENRE_INDEXES = (2, 4, 5, 6)
 SHOW_TYPE = {101: "基础", 102: "进阶", 103: "专家", 104: "大师", 105: "传奇"}
 CLASSIC_TIER = {0: "初级", 1: "中级", 2: "高级"}
 CLASSIC_RAW = {11: "基础", 12: "进阶", 13: "专家", 14: "大师", 15: "传奇"}
+# 曲库记录的 categoryNew 是 MusicCategoryNew 那套编号：1 国语 / 2 粤语 /
+# 3 韩文 / 4 欧美 / 6 其他。和成绩接口的 musicIndex 分类不是一套。
+GENRE_NAMES = {1: "国语", 2: "粤语", 3: "韩文", 4: "欧美", 6: "其他"}
 
 
 def _tier_short(tier):
@@ -155,6 +158,11 @@ def _load_tokens(plugin_data_dir, preferred_uids=None):
 # 音频直链都在里面）。用 _api 默认的 2MB 上限会直接把每一页都判成超限，
 # 自制谱永远刷不进去，所以这里单独放宽到 8MB。
 USER_PAGE_MAX_BYTES = 8 << 20
+
+# 自制谱列表接口不返回曲风，但支持 language 参数按曲风筛选（和
+# MusicCategoryNew 同一套编号：1 国语 / 2 粤语 / 3 韩语 / 4 欧美 / 6 其他）。
+# 2026-12-20 实测五类合并 6127 首，与不带筛选的 RecordCount 一致，无重复无遗漏。
+USER_LANG_CATEGORIES = (1, 2, 3, 4, 6)
 
 
 def _api(path, token, params=None, max_bytes=None):
@@ -270,7 +278,7 @@ def _norm_official(song):
     }
 
 
-def _norm_user(item):
+def _norm_user(item, category=None):
     return {
         "source": "user",
         "name": item.get("GoodsName") or "?",
@@ -284,6 +292,8 @@ def _norm_user(item):
         "hasShow": bool(item.get("HasShow")),
         "intro": item.get("GoodsIntro") or "",
         "audioUrl": item.get("AudioUrl") or "",
+        # 曲风：列表接口不给，由 language 筛选请求反推（见 _fetch_user）
+        "categoryNew": category,
     }
 
 
@@ -1181,6 +1191,8 @@ class MusicLib:
                     "levels": levels,
                     "from": "下架检测",
                     "delisted": True,
+                    # 旧主库里有曲风就一起带下来，别丢
+                    "categoryNew": song.get("MusicCategoryNew"),
                 }
                 added += 1
             elif not ent.get("delisted"):
@@ -1261,7 +1273,7 @@ class MusicLib:
                 # 让上层知道这条记录覆盖了几个难度，方便提示「其余难度未知」
                 "extra_scope": ("song" if (ent.get("from") == "账号视角"
                                             or ent.get("from") == "下架检测") else "chart"),
-                "categoryNew": None,
+                "categoryNew": ent.get("categoryNew"),
             })
         return records
 
@@ -1550,24 +1562,37 @@ class MusicLib:
             return self._fetch_user(self._user_path())
 
     def _fetch_user(self, path):
-        """翻页拉取自制谱（调用方负责加锁）。"""
-        items, page, total = [], 1, 0
-        while page <= 30:
-            d = self._fetch(
-                "/Dance/api/Goods/GetGoodsMusic",
-                {"page": page, "pagesize": 1000, "orderby": 3, "ordertype": 2},
-                max_bytes=USER_PAGE_MAX_BYTES,
-            )
-            lst = (d or {}).get("List") or []
-            if not lst:
-                break
-            items.extend(_norm_user(x) for x in lst)
-            total = int((d or {}).get("RecordCount") or 0)
-            # RecordCount 缺失或为 0 时继续翻，直到拿到空页为止
-            if total > 0 and len(items) >= total:
-                break
-            page += 1
-            time.sleep(0.3)
+        """按曲风分类翻页拉取自制谱（调用方负责加锁）。
+
+        列表接口不返回曲风，但支持 ``language`` 参数按曲风筛选。五类各翻
+        一遍，曲风由请求参数反推，音乐库就有了自制谱的曲风。
+        """
+        items, seen = [], set()
+        for lang in USER_LANG_CATEGORIES:
+            page, got, total = 1, 0, 0
+            while page <= 30:
+                d = self._fetch(
+                    "/Dance/api/Goods/GetGoodsMusic",
+                    {"page": page, "pagesize": 1000, "orderby": 3,
+                     "ordertype": 2, "language": lang},
+                    max_bytes=USER_PAGE_MAX_BYTES,
+                )
+                lst = (d or {}).get("List") or []
+                if not lst:
+                    break
+                for x in lst:
+                    mid = str(x.get("MusicID") or "")
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    items.append(_norm_user(x, lang))
+                got += len(lst)
+                total = int((d or {}).get("RecordCount") or 0)
+                # RecordCount 缺失或为 0 时继续翻，直到拿到空页为止
+                if total > 0 and got >= total:
+                    break
+                page += 1
+                time.sleep(0.3)
         if not items or len(items) < 1000:
             self.last_error = "自制谱数据残缺（%d 条），不覆盖缓存" % len(items)
             return False  # 翻页异常拿到的残缺数据不要覆盖好缓存
@@ -1712,6 +1737,9 @@ class MusicLib:
         if has_bad:
             title += "\n  ⚠️ 存在异常谱面，游戏内购买时会提示"
         lines = [title]
+        genre = GENRE_NAMES.get(record.get("categoryNew"))
+        if genre:
+            lines.append("  曲风：%s" % genre)
         dur = record.get("duration")
         if dur:
             label = "%d:%02d" % (int(dur) // 60, int(dur) % 60)

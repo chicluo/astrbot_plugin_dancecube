@@ -3,13 +3,17 @@
 命令：
   /舞立方登录  —— 生成二维码，仅触发者扫码；成功后记住该 QQ 的 token 并展示个人信息
   /mydc        —— 个人信息图（积分 / 全连率 / 全国排名 / 金币 / 游玩次数 / 天梯）
+  /查看        —— 查看他人信息（/查看 <对方ID>），复用 /mydc 的卡片模板；
+                  /查看 开|关|状态 管理当前群/私聊的开关（默认关，群聊仅主控可开）
   /myrt        —— B15 + R15 战力分析图
   /myrtb30     —— B30 战力分析图
   /myrtb50     —— B50 战力分析图
   /myrtap30    —— AP30 战力分析图
+                  （以上四条末尾加 <对方ID> 可生成他人图；/myrt 追加 ID 会提示 R15 不可用）
   /曲目        —— 曲库查询 / 官谱全表 / 自制谱全表
   /曲库补全    —— 批量探测缺时长/码率的自制谱（仅主控）；期间单曲查询会提示稍后再试
-  /导出成绩    —— 导出成绩为 xlsx；参数：官谱 / 自制谱 / 天梯[S5] / 全民星 / 战队
+  /导出成绩    —— 导出成绩为 xlsx；参数：官谱 / 自制谱 / 天梯[S5] / 全民星 / 战队，
+                  末尾加 <对方ID> 可导出他人成绩（对方隐藏则拒绝）
   /收藏        —— 增加/删除 <曲目ID>（添加/移除同名）或导出收藏曲目的成绩表
   /舞立方退出  —— 清除当前 QQ 的 token
 
@@ -267,6 +271,13 @@ class DanceCube(star.Star):
     @filter.command("mydc", alias={"个人信息"})
     async def mydc(self, event: AstrMessageEvent):
         async for r in self._emit(event, self.service.info_card(self._ctx(event))):
+            yield r
+
+    @filter.command("查看", alias={"查看信息"})
+    async def dc_view(self, event: AstrMessageEvent, uid: str = ""):
+        async for r in self._emit(
+            event, self.service.view(self._ctx(event), uid)
+        ):
             yield r
 
     @filter.command("myrt", alias={"战力分析"})

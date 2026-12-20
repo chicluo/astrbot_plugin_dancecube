@@ -151,9 +151,11 @@ def level_type_name(lev, old):
     return difficulty_name(lev, old)
 
 
-# 曲风：MusicCategoryNew 1 国语 / 3 韩文 / 4 欧美 / 6 其他。
-# musicIndex 2..6 只是 GetMyRankNew 的分类请求参数，语义不同，不再拿来当曲风显示。
-GENRE_NAMES = {1: "国语", 3: "韩文", 4: "欧美", 6: "其他"}
+# GetMyRankNew 的 musicIndex 2..6 就是曲风分类（官谱、自制谱共用），
+# 键是请求参数，和曲库字段 MusicCategoryNew 的编号不是一套，别混用：
+#   成绩分类 musicIndex：2 国语 / 3 粤语 / 4 韩文 / 5 欧美 / 6 其他
+#   MusicCategoryNew：    1 国语 / 2 粤语 / 3 韩文 / 4 欧美 / 6 其他
+SCORE_GENRE_NAMES = {2: "国语", 3: "粤语", 4: "韩文", 5: "欧美", 6: "其他"}
 
 
 # ---------------------------------------------------------------- 基础设施
@@ -279,12 +281,12 @@ class Player:
         # 都会用到它，不缓存就是三次 GetLastPlay
         self._recent = None
         self._lib_index = None
-        self._lib_categories = None
         self._volumes = None
         self._info = None
         self._lib_names = None
         self._user_names = None
         self._visible_ids = None
+        self._ladder_season = ""
 
     def lib_lookup(self, music_id, level, old=None):
         """用曲库反查 (musicId, 定数) → MusicLevNew。
@@ -420,18 +422,6 @@ class Player:
         self._recent = d if isinstance(d, list) else []
         return self._recent
 
-    def _category_of(self, music_id):
-        """官谱曲风：用曲库 MusicCategoryNew 反查，和「官谱全表」同一套映射。"""
-        if self._lib_categories is None:
-            idx = {}
-            try:
-                for s in self.music_library():
-                    idx[str(s.get("MusicID"))] = s.get("MusicCategoryNew")
-            except Exception:  # noqa: BLE001
-                pass
-            self._lib_categories = idx
-        return self._lib_categories.get(str(music_id))
-
     def recent_songs(self, n=None, official_only=False):
         """最近游玩记录，字段与 scores() 对齐，方便统一渲染。
 
@@ -509,7 +499,8 @@ class Player:
 
         def fetch(cls):
             rep = self.api.get(
-                "/Dance/api/User/GetMyRankNew", {"musicIndex": str(cls)}
+                "/Dance/api/User/GetMyRankNew",
+                {"musicIndex": str(cls), "userId": self.uid},
             )[1]
             time.sleep(0.15)
             return cls, rep
@@ -520,7 +511,6 @@ class Player:
                 if not isinstance(rep, list):
                     continue
                 for song in rep:
-                    cat = self._category_of(song.get("MusicID"))
                     for r in (song.get("ItemRankList") or []):
                         lev = int(r.get("MusicLev", 0))
                         lv = int(r.get("MusicRank", 0))
@@ -538,7 +528,8 @@ class Player:
                             "name": song.get("Name"),
                             "ownerType": int(song.get("OwnerType", 0)),
                             "cls": cls,
-                            "clsName": GENRE_NAMES.get(cat) or "",
+                            # 成绩按曲风分类请求，分类即曲风；官谱、自制谱都适用
+                            "clsName": SCORE_GENRE_NAMES.get(cls, ""),
                             "levelType": lev,
                             "levelTypeName": self._level_name(song.get("MusicID"), lv, lev, old),
                             "diff": int(old) if old is not None else -1,
@@ -548,6 +539,9 @@ class Player:
                             "score": score,
                             "combo": int(r.get("ComboCount", 0)),
                             "miss": int(r.get("PlayerMiss", 0)),
+                            # 全服单曲排名（"我的排名"接口的 MusicRanking 字段）；
+                            # 和定数 MusicRank 是两回事
+                            "ranking": r.get("MusicRanking"),
                             "time": r.get("RecordTime"),
                             "rating": rating,
                             "rating_exact": rating_exact,
@@ -598,6 +592,7 @@ class Player:
         """天梯（全民星）段位与分数：(grade, point)。取当前赛季，否则最近赛季。"""
         st, d = self.api.get("/Dance/api/Match/GetQuanMinSeasons")
         if not isinstance(d, list) or not d:
+            self._ladder_season = ""
             return None, None
         pick = None
         for s in d:
@@ -611,7 +606,12 @@ class Player:
                     break
         if pick is None:
             pick = d[-1]
+        self._ladder_season = str(pick.get("MatchName") or "")
         return pick.get("LevelGrade"), pick.get("LevelPoint")
+
+    def ladder_season_name(self):
+        """最近一次 ladder() 取到的赛季名（如「天梯赛S5赛季」），供卡片标注。"""
+        return self._ladder_season
 
     def quanmin_seasons(self):
         """天梯（全民星）赛季列表：每季一条 LevelPoint/LevelGrade。"""
@@ -635,7 +635,8 @@ class Player:
         while page <= max_pages:
             st, d = self.api.get(
                 "/Dance/api/Match/GetMatchListByUser",
-                {"matchType": int(match_type), "page": page, "pageSize": 200},
+                {"matchType": int(match_type), "page": page, "pageSize": 200,
+                 "userId": self.uid},
             )
             if st != 200 or not isinstance(d, dict):
                 break
@@ -782,6 +783,197 @@ class Player:
         aps = [s for s in self.official() if s["grade"] == "AP"]
         ordered = sorted(aps, key=lambda s: _time_key(s.get("time")), reverse=True)
         return sorted(ordered, key=lambda s: -int(s.get("level") or 0))[:n]
+
+
+class TargetPlayer(Player):
+    """用当前账号的 token 查别人：uid 换成目标玩家（/导出成绩 <对方ID> 用）。
+
+    GetInfo / GetMyRankNew / GetMatchListByUser 认 userId（实测）；
+    GetQuanMinSeasons 不认，返回的 LevelPoint/LevelGrade 还是登录账号自己的，
+    所以导出对战时由 export_matches(target=True) 忽略它。
+    """
+
+    other_view = True
+
+    def __init__(self, token, uid):
+        super().__init__({"access_token": token, "userId": str(uid)})
+
+    # 这些接口只给 token 本人的数据，对别人一律当不可用，别拿自己号的去充数
+    def account(self):
+        return None
+
+    def stats_items(self):
+        return None
+
+    def history(self):
+        return None
+
+    def ladder(self):
+        return None
+
+    def passed_text(self):
+        """通过歌曲：成绩表里的官谱谱面数（已下架的历史谱面拿不到，只写文本）。"""
+        return "已下架+%d" % sum(
+            1 for s in (self.scores() or []) if int(s.get("ownerType") or 0) == 1)
+
+
+class OtherPlayer:
+    """/查看 用的他人数据适配器：只实现 build_info 需要的几个方法。
+
+    能拿到的：
+    - ``GetInfo?userId=``：昵称/头像/地区/战队/LVRATIO/积分/全连率/全国排名
+    - ``GetMyRankNew?userId=``：成绩（按曲风 5 类拉，用来算评级分布）
+
+    只能查自己的接口（带 userId 返回 400「不允许查看其它用户」）：
+    GetAccountInfo、GetLvRatioHistory、ReplyTextItem、GetQuanMinSeasons。
+    对应方法返回 None，build_info 在图上写「不可用」；隐私账号的
+    资料/成绩由 build_info 按 IsPrivate 写「已隐藏」。
+    """
+
+    other_view = True
+
+    def __init__(self, api, uid):
+        self.api = api
+        self.uid = str(uid)
+        self._info = None
+        self._scores = None
+        self._ladder_season = ""
+
+    def info(self):
+        if self._info is None:
+            st, d = self.api.get(
+                "/Dance/api/User/GetInfo",
+                {"userId": self.uid, "getNationRank": "true"},
+            )
+            self._info = d if st == 200 and isinstance(d, dict) else {}
+        return self._info
+
+    def account(self):
+        return None
+
+    def stats_items(self):
+        return None
+
+    def history(self):
+        return None
+
+    def ladder(self):
+        return None
+
+    def ladder_season_name(self):
+        return self._ladder_season
+
+    def scores(self):
+        if self._scores is not None:
+            return self._scores
+        from concurrent.futures import ThreadPoolExecutor
+
+        def fetch(cls):
+            st, rep = self.api.get(
+                "/Dance/api/User/GetMyRankNew",
+                {"musicIndex": str(cls), "userId": self.uid},
+            )
+            time.sleep(0.15)
+            return cls, (rep if st == 200 and isinstance(rep, list) else None)
+
+        out, denied = [], 0
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for cls, rep in pool.map(fetch, (2, 3, 4, 5, 6)):
+                if rep is None:
+                    denied += 1
+                    continue
+                for song in rep:
+                    for r in (song.get("ItemRankList") or []):
+                        pct = int(r.get("PlayerPercent", 0))
+                        acc = pct / 100.0
+                        out.append({
+                            "musicId": song.get("MusicID"),
+                            "name": song.get("Name"),
+                            "ownerType": int(song.get("OwnerType", 0)),
+                            "cls": cls,
+                            "acc": acc,
+                            "grade": grade_of(acc, int(r.get("PlayerMiss", 0))),
+                        })
+        # 只要有一类被拒就整块当看不到，宁可显示占位也不给残缺分布
+        # （隐私账号五类全 400；build_info 按 IsPrivate 区分「已隐藏」/「不可用」）
+        self._scores = None if denied else out
+        return self._scores
+
+    def _matches(self, match_type):
+        out, page = [], 1
+        while page <= 25:
+            st, d = self.api.get(
+                "/Dance/api/Match/GetMatchListByUser",
+                {"matchType": int(match_type), "page": page,
+                 "pageSize": 200, "userId": self.uid},
+            )
+            if st != 200 or not isinstance(d, dict):
+                break
+            chunk = d.get("List") or []
+            out.extend(chunk)
+            if not chunk or len(out) >= int(d.get("RecordCount") or 0):
+                break
+            page += 1
+        return out
+
+    def team_win_text(self):
+        """战队赛胜率：按对局记录推算；隐私账号返回 None → 已隐藏。
+
+        记录自带 IsWinner（实测与奖励金币完全一致：胜 199 / 负 68）；
+        没有 IsWinner 的老记录用金币兜底。
+        """
+        if self.info().get("IsPrivate"):
+            return None
+        recs = self._matches(1)
+        if not recs:
+            return "无"
+        wins = 0
+        for r in recs:
+            won = r.get("IsWinner")
+            if not isinstance(won, bool):
+                won = int(r.get("GoldAdded") or 0) >= 100
+            if won:
+                wins += 1
+        pct = wins * 100.0 / len(recs)
+        if abs(pct - round(pct)) < 1e-9:
+            return "%d%%" % round(pct)
+        return "%.2f%%" % pct
+
+    def passed_text(self):
+        """通关歌曲：成绩表里的官谱谱面数。已下架的历史谱面拿不到，只写文本。"""
+        scores = self.scores()
+        if scores is None:
+            return None
+        return "已下架+%d" % sum(
+            1 for s in scores if int(s.get("ownerType") or 0) == 1)
+
+    def ladder_point_text(self):
+        """天梯分：定级分拿不到，只显示「定级分+赛季内累计」。"""
+        st, seasons = self.api.get("/Dance/api/Match/GetQuanMinSeasons")
+        cur, pick = None, None
+        if st == 200 and isinstance(seasons, list):
+            for s in seasons:
+                if s.get("IsCurrent"):
+                    cur, pick = s.get("MatchDefineID"), s
+                    break
+            if pick is None:
+                for s in seasons:
+                    if s.get("IsLast"):
+                        cur, pick = s.get("MatchDefineID"), s
+                        break
+            if pick is None and seasons:
+                cur, pick = seasons[-1].get("MatchDefineID"), seasons[-1]
+        if pick is not None:
+            self._ladder_season = str(pick.get("MatchName") or "")
+        if self.info().get("IsPrivate"):
+            return None
+        total = 0
+        if cur is not None:
+            for r in self._matches(4):
+                if r.get("MatchDefineID") == cur:
+                    total += int(r.get("StarPointAdded") or 0)
+        # 累计可能是负数（输局扣分）：正数「定级分+2000」、负数「定级分-5」
+        return "定级分%+d" % total
 
 
 # ---------------------------------------------------------------- 渲染
