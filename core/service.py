@@ -2023,7 +2023,17 @@ class DanceCubeService:
             items = pending.get(key) or []
             if items:
                 lines.append("%s %d 首：%s" % (label, len(items), "、".join(items)))
-        lines.append("完整列表：/曲目 官谱全表")
+        # 全表指令跟着「哪一类真的变了」走：只有自制谱动过就别让人去翻官谱。
+        # 两类都变 → 各占一行，群聊里缩进不可靠，不硬对齐。
+        changed = [
+            name for name, key in (("官谱", "official"), ("自制谱", "user"))
+            if pending.get(key + "_new") or pending.get(key + "_gone")
+        ]
+        if len(changed) == 1:
+            lines.append("完整列表：/曲目 %s全表" % changed[0])
+        elif len(changed) == 2:
+            for name in changed:
+                lines.append("%s完整列表：/曲目 %s全表" % (name, name))
         return "\n".join(lines)
 
     async def _push_pending(self, exclude_umo: str = "", want_text: bool = False):
