@@ -728,9 +728,9 @@ class DanceCubeService:
             self._phone_pending.pop(uid, None)
 
     @staticmethod
-    def _phone_hint(phone):
-        return ("短信已发送到 %s，5 分钟内发「/短信验证码 <收到的码>」完成登录。"
-                % dc_phone.mask_phone(phone))
+    def _phone_hint():
+        """短信已发出去的提示。不写号码——群里也照发，少泄露一点是一点。"""
+        return "短信已发送，5 分钟内发「/短信验证码 <收到的码>」完成登录。"
 
     async def phone_login(self, ctx: RequestContext, arg: str = ""):
         """`/手机号登录 [手机号]`：没带号码就复用上次登录用的那个。
@@ -809,7 +809,7 @@ class DanceCubeService:
                 code = ""
             else:
                 st["sms_deadline"] = time.time() + self.PHONE_TTL
-                yield Text("📱 " + self._phone_hint(phone))
+                yield Text("📱 " + self._phone_hint())
                 return
 
         path = self._phone_save_graph(uid, img)
@@ -854,7 +854,7 @@ class DanceCubeService:
             yield Image(str(self._phone_save_graph(uid, img)))
             return
         st["sms_deadline"] = time.time() + self.PHONE_TTL
-        yield Text("📱 " + self._phone_hint(phone))
+        yield Text("📱 " + self._phone_hint())
 
     async def sms_code(self, ctx: RequestContext, arg: str = ""):
         """`/短信验证码 <码>`：换 token 并落盘。"""
