@@ -785,11 +785,12 @@ class Player:
         return sorted(ordered, key=lambda s: -int(s.get("level") or 0))[:n]
 
     def newest(self, n=15):
-        """最新记录：全量成绩里按最后一次游玩时间倒序的前 n 首（每首一条）。
+        """最新记录：全量成绩里按最后一次游玩时间倒序的前 n 条。
 
         `GetLastPlay` 只给 token 本人，查他人时没有 R15；但 `GetMyRankNew`
         每条成绩都带 `RecordTime`，切到他人 userId 也照样返回。所以他人
-        「最近」只能这个口径：**每首曲子最后一次成绩**，不是逐局流水。
+        「最近」只能这个口径：**每条谱面最后一次成绩**，不是逐局流水。
+        同一首歌的不同难度各算一条，不去重。
         """
         rows = [s for s in (self.scores() or []) if s.get("time")]
         return sorted(rows, key=lambda s: _time_key(s.get("time")), reverse=True)[:n]

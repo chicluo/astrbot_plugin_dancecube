@@ -546,7 +546,12 @@ def item_by_type(items, item_type, default="-"):
     return default
 
 
-def build(player, mode="b15", lv=12):
+def build(player, mode="b15", lv=12, newest=False):
+    """newest=True 时 both 模式的第二段出 N15（最新记录）而不是 R15。
+
+    自己的号也能要 N15：`/myrt <自己的ID>` 走的是「查自己」那套数据
+    （游玩次数、战力变化都在），只把最近游玩那段换口径。
+    """
     info = player.info()
     other_view = bool(getattr(player, "other_view", False))
     raw_items = None if other_view else [
@@ -558,14 +563,14 @@ def build(player, mode="b15", lv=12):
 
     if mode == "both":
         b15 = player.best(15)
-        if other_view:
-            # 他人拿不到 GetLastPlay（只认 token 本人），没有逐局的 R15：
-            # 退回全量成绩里的 RecordTime，口径是「最近更新成绩的 15 首」，
+        if newest or other_view:
+            # 拿不到 GetLastPlay（或本人明确要 N15），没有逐局的 R15：
+            # 退回全量成绩里的 RecordTime，口径是「最近更新成绩的 15 条」，
             # 所以标题写 N15，别让人误以为是最近 15 局。
             latest = player.newest(15)
             latest_title = "N15 最新记录"
             # 副标题别太长：右边的免责声明从标题后 18px 起画，撑长会压上去
-            latest_sub = "最近更新的 15 首 · 01 为最新"
+            latest_sub = "最近更新的 15 条 · 01 为最新"
         else:
             latest = player.recent_songs(15)
             latest_title = "R15 最近游玩"

@@ -553,11 +553,13 @@ class DanceCubeService:
             return None, "连接舞立方失败（网络超时），请稍后再试。"
         return None, "舞立方接口返回异常（HTTP %s），请稍后再试。" % status
 
-    async def _render(self, player: Player, mode: str, uid: str) -> Path:
+    async def _render(self, player: Player, mode: str, uid: str,
+                      newest: bool = False) -> Path:
         if mode == "info":
             img = await asyncio.to_thread(build_info, player)
         else:
-            img = await asyncio.to_thread(dc_image.build, player, mode)
+            img = await asyncio.to_thread(dc_image.build, player, mode,
+                                          newest=newest)
         out = self._tmp_path(mode, uid)
         await asyncio.to_thread(img.save, str(out), "PNG")
         await asyncio.to_thread(self._clean_tmp)
@@ -799,10 +801,15 @@ class DanceCubeService:
         if not self.allowed(ctx):
             return
         target = self._export_target(ctx, "")
-        if target and not self.other_query_allowed(ctx):
+        # 末尾 ID 就是自己 → 数据全按「查自己」走（游玩次数、战力变化都在），
+        # 只是 both 模式的最近游玩那段换成 N15；也不受「查询他人」开关限制
+        tok = self.load_token(ctx.user_id)
+        own_uid = str((tok or {}).get("userId") or "")
+        is_self = bool(target and own_uid and target == own_uid)
+        if target and not is_self and not self.other_query_allowed(ctx):
             yield Text(self._other_query_hint(ctx))
             return
-        if target and mode == "r12":
+        if target and not is_self and mode == "r12":
             # R12 池是拿本人逐局流水滚出来的，他人没有池，也不该共用
             yield Text("r12靠本账号的历史成绩建池，他人不可用。")
             return
@@ -810,7 +817,8 @@ class DanceCubeService:
         if not player:
             yield Text(err)
             return
-        if target:
+        newest = is_self
+        if target and not is_self:
             other = dc_client.TargetPlayer(player.api.token, target)
             info = await asyncio.to_thread(other.info)
             if info.get("IsPrivate"):
@@ -848,9 +856,9 @@ class DanceCubeService:
                 await asyncio.to_thread(self._snapshot_ratio, player, "r12")
                 yield Image(str(out))
                 return
-            path = await self._render(player, mode, ctx.user_id)
-            if not target:
-                # 别人的号不写战力快照
+            path = await self._render(player, mode, ctx.user_id, newest=newest)
+            if not target or is_self:
+                # 别人的号不写战力快照；末尾填自己 ID 的仍算自己的号
                 await asyncio.to_thread(self._snapshot_ratio, player, mode)
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
