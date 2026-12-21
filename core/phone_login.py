@@ -58,7 +58,11 @@ def _message(raw):
     hints = {
         "invalid_grant": "短信验证码不对或已过期",
         "unsupported_grant_type": "登录参数不被接受",
-        "unauthorized_client": "客户端未授权",
+        # 实测：client_credentials 下 client_id 必须是服务端「登记过」的
+        # （二维码 ID / 微信 openid / 手机号）。手机号没登记多半是这个号
+        # 没在舞立方绑过账号，不是参数写法的问题。
+        "unauthorized_client": "这个手机号没有被认可为登录凭证"
+                              "（多半是还没在舞立方绑定账号）",
     }
     try:
         d = json.loads(raw.decode("utf-8", "replace"))
@@ -206,24 +210,29 @@ def send_sms(phone, graph_code):
 def login_by_sms(phone, sms_code):
     """手机号 + 短信验证码换 token。
 
-    APP 的 bundle 里能看到 `username` / `smsCode` / `phone` 三个键，
-    但看不到 `grant_type`。二维码登录那边是 ``client_id=<二维码 ID>``，
-    类比过来手机号登录可能把号码塞 client_id、把短信码塞 password。
-    所以按可能性从高到低试几种形状，谁换到 access_token 就用谁；
-    全失败就抛出最后一次的原因。
+    形状来自 APP 的 bundle（`pages/telLogin` 的 `getToken`，混淆解码后）：
+
+        {client_type: gClientType.phone,
+         grant_type: gGrantType.client,
+         client_id:   手机号,
+         client_secret: 短信验证码}
+
+    也就是说手机号登录是 **client_credentials 那一套**，号码当 client_id、
+    短信码当 client_secret，和二维码登录（client_id=二维码 ID）同构。
+    后面几种是兜底：万一服务端改了 `client_type` 的取值也不至于立刻挂。
     """
     code = str(sms_code or "").strip()
     if not code:
         raise RuntimeError("短信验证码不能为空")
     ph = str(phone)
     shapes = (
+        {"client_type": "phone", "grant_type": "client_credentials",
+         "client_id": ph, "client_secret": code},
+        {"client_type": "app", "grant_type": "client_credentials",
+         "client_id": ph, "client_secret": code},
+        {"client_type": "phone", "grant_type": "password",
+         "client_id": ph, "client_secret": code},
         {"grant_type": "password", "username": ph, "password": code},
-        {"grant_type": "password", "username": ph, "smsCode": code},
-        {"grant_type": "password", "client_type": "phone",
-         "username": ph, "password": code},
-        {"grant_type": "password", "client_id": ph, "password": code},
-        {"grant_type": "password", "client_id": ph, "client_secret": code},
-        {"grant_type": "password", "phone": ph, "smsCode": code},
     )
     last = ""
     for data in shapes:

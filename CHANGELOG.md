@@ -6,6 +6,7 @@
 
 - **手机号登录**：`/手机号登录 [手机号]`、`/图形验证码 <码>`、`/短信验证码 <码>` 三段式登录，不依赖微信扫码。
   - 流程：`GetGraphCode?phone=` 取图形码 → OCR 自动识别 → `GetSMSCode?phone=&graphCode=` 发短信 → `/Dance/token` 换 token。图形码错时服务端不会真发短信（实测返回「验证码错误」）。
+  - 换 token 的形状是从 APP bundle 里解出来的：`client_type=phone&grant_type=client_credentials&client_id=<手机号>&client_secret=<短信码>`，和二维码登录同构（那边 `client_id` 是二维码 ID）。`client_id` 必须是服务端登记过的，没绑过手机号的号码会回 `unauthorized_client`。
   - **图形验证码 OCR 自动填**：优先 `ddddocr`，没装则退 `rapidocr_onnxruntime`，都没有就转人工。字符集锁死为十六进制 `0-9a-f`（80 张采样确认，没有 O/o/i/l 这类形近字），长度必须是 5——实测漏字率约 17%，全部漏在末位，所以识别失败时自动换一张重试，最多 3 张。
   - **手机号记忆**：登录成功后把号码存进 `plugin_data/<插件>/phone.json`；下次 `/手机号登录` 不带参数直接复用。首次（本地没记过号）只允许私聊，记过之后群聊也能用。日志与提示一律显示 `138****8000` 这种脱敏形式。
   - **短信码 5 分钟有效**：本地按 300 秒计时，过期直接拒绝并清掉流程。
