@@ -29,9 +29,11 @@ from . import image as dc_image
 from . import login as dc_login
 from . import music as dc_music
 from . import net
+from . import phone_login as dc_phone
 from .client import Player
 from .export import EXPORT_KINDS, MATCH_KINDS, export_matches, export_scores
 from .image_r12 import build_r12
+from .phone_store import PhoneStore
 from .profile_image import build_info
 from .push import PushStore
 from .switches import ToggleStore
@@ -348,6 +350,10 @@ class DanceCubeService:
         self._view_store = ToggleStore(str(self.data_dir / "other_query.json"),
                                        logger=self.logger)
         self._r12 = None
+        # 手机号登录：记过的手机号 + 进行中的流程（只在内存里，5 分钟就清）
+        self._phone_store = PhoneStore(str(self.data_dir / "phone.json"),
+                                       logger=self.logger)
+        self._phone_pending: dict[str, dict] = {}
         # 后台任务句柄（自制谱补刷等），持有强引用防止被 GC 提前回收
         self._bg_tasks: set[asyncio.Task] = set()
         # 正在后台建 R12 池的 uid，用来挡住重复触发
@@ -698,6 +704,227 @@ class DanceCubeService:
             yield Text("退出成功")
         else:
             yield Text("您未登录，无需退出")
+
+    # ------------------------------------------------------------ 手机号登录
+    # 状态只放内存，5 分钟清一次。手机号成功登录后才落盘（phone.json），
+    # 方便下次不带参数直接复用。
+    PHONE_TTL = 300
+
+    def _phone_state(self, uid):
+        """取进行中的流程；过期就丢掉。"""
+        st = self._phone_pending.get(uid)
+        if not st:
+            return None
+        if st.get("deadline", 0) < time.time():
+            self._phone_pending.pop(uid, None)
+            return None
+        return st
+
+    def _phone_sweep(self):
+        """随手清掉过期流程，免得字典一直涨。"""
+        now = time.time()
+        for uid in [k for k, v in self._phone_pending.items()
+                    if (v or {}).get("deadline", 0) < now]:
+            self._phone_pending.pop(uid, None)
+
+    @staticmethod
+    def _phone_hint(phone):
+        return ("短信已发送到 %s，5 分钟内发「/短信验证码 <收到的码>」完成登录。"
+                % dc_phone.mask_phone(phone))
+
+    async def phone_login(self, ctx: RequestContext, arg: str = ""):
+        """`/手机号登录 [手机号]`：没带号码就复用上次登录用的那个。
+
+        首次（本地还没记过号码）只允许私聊，避免手机号在群里被看光、
+        也避免有人拿别人的号码发短信；记过之后群聊也能直接复用。
+        """
+        if not self.allowed(ctx):
+            return
+        uid = ctx.user_id
+        self._phone_sweep()
+        phone = self._parse_phone(arg)
+        remembered = self._phone_store.get(uid)
+        if not phone and str(arg or "").strip():
+            yield Text("手机号格式不对，要 11 位大陆手机号（可带 +86 / 空格 / 横杠）。")
+            return
+        if not phone:
+            phone = remembered
+            if not phone:
+                yield Text(
+                    "用法：/手机号登录 <11 位手机号>（首次）。\n"
+                    "登录成功后会记住这个号，之后直接发 /手机号登录 就行。")
+                return
+        if not dc_phone.valid_phone(phone):
+            yield Text("手机号格式不对，要 11 位大陆手机号。")
+            return
+        if not remembered and ctx.is_group:
+            yield Text(
+                "首次用手机号登录请在私聊里发：/手机号登录 %s\n"
+                "登录成功后会记住这个号码，之后在群里直接发 /手机号登录 就能复用。"
+                % dc_phone.mask_phone(phone))
+            return
+        cfg = self._cfg(ctx)
+        if as_bool(cfg.get("login_admin_only"), False):
+            owner = str(cfg.get("owner_qq") or "").strip()
+            if not owner:
+                yield Text("管理员开了「仅管理员可登录」却没配 owner_qq，现在谁都登不了；"
+                           "请联系管理员补配置。")
+                return
+            if uid != owner:
+                yield Text("管理员开启了「仅管理员可登录」，请联系管理员。")
+                return
+        running = self._pending.get(uid)
+        if running and not running.done():
+            yield Text("你已有一次扫码登录正在进行中，等它结束或先发 /舞立方退出。")
+            return
+        wait = self._cooldown_wait(uid, seconds=10, kind="login", cfg=self._cfg(ctx))
+        if wait:
+            yield Text("登录操作太频繁，请 %d 秒后再试。" % wait)
+            return
+
+        st = {"phone": phone, "deadline": time.time() + self.PHONE_TTL,
+              "sms_deadline": 0.0}
+        # OCR 不是百发百中（实测 83%，漏的几乎都是末位少一位），漏了就换个码
+        # 重来——比让用户对着 62x21 的图打字快。最多 3 张，仍不行转人工。
+        img, code, last_err = None, "", ""
+        for _attempt in range(3):
+            try:
+                img = await asyncio.to_thread(dc_phone.request_graph, phone)
+            except Exception as e:  # noqa: BLE001
+                last_err = safe_error(e)
+                break
+            code = await asyncio.to_thread(dc_phone.recognize_graph, img)
+            if code:
+                break
+        if img is None:
+            yield Text("获取图形验证码失败：%s" % last_err)
+            return
+        self._phone_pending[uid] = st
+        if code:
+            try:
+                await asyncio.to_thread(dc_phone.send_sms, phone, code)
+            except Exception as e:  # noqa: BLE001
+                # 自动识别出的码被服务端判错：别再猜，把图给人看
+                last_err = safe_error(e)
+                code = ""
+            else:
+                st["sms_deadline"] = time.time() + self.PHONE_TTL
+                yield Text("📱 " + self._phone_hint(phone))
+                return
+
+        path = self._phone_save_graph(uid, img)
+        ok, why = dc_phone.ocr_status()
+        if not ok:
+            tip = "（本机 OCR 不可用：%s）" % why
+        elif last_err:
+            tip = "（自动识别没通过：%s）" % last_err
+        else:
+            tip = ""
+        yield Text("请输入图片里的图形验证码%s\n"
+                   "发「/图形验证码 <码>」；5 分钟内有效。" % tip)
+        yield Image(str(path))
+
+    async def graph_code(self, ctx: RequestContext, arg: str = ""):
+        """`/图形验证码 <码>`：手动补输入，然后发短信。"""
+        if not self.allowed(ctx):
+            return
+        uid = ctx.user_id
+        st = self._phone_state(uid)
+        if not st:
+            yield Text("没有进行中的登录，先发 /手机号登录。")
+            return
+        code = "".join(str(arg or "").split()).lower()
+        if not code:
+            yield Text("用法：/图形验证码 <图片里的 5 位字符>")
+            return
+        phone = st["phone"]
+        try:
+            await asyncio.to_thread(dc_phone.send_sms, phone, code)
+        except Exception as e:  # noqa: BLE001
+            # 图形码错：换一张新的，省的再发一次 /手机号登录
+            try:
+                img = await asyncio.to_thread(dc_phone.request_graph, phone)
+            except Exception:  # noqa: BLE001
+                self._phone_pending.pop(uid, None)
+                yield Text("验证码没通过（%s），重新获取图形码也失败了，请稍后再试。"
+                           % safe_error(e))
+                return
+            st["deadline"] = time.time() + self.PHONE_TTL
+            yield Text("验证码没通过（%s），已换一张，再看一次图。" % safe_error(e))
+            yield Image(str(self._phone_save_graph(uid, img)))
+            return
+        st["sms_deadline"] = time.time() + self.PHONE_TTL
+        yield Text("📱 " + self._phone_hint(phone))
+
+    async def sms_code(self, ctx: RequestContext, arg: str = ""):
+        """`/短信验证码 <码>`：换 token 并落盘。"""
+        if not self.allowed(ctx):
+            return
+        uid = ctx.user_id
+        st = self._phone_state(uid)
+        if not st:
+            yield Text("没有进行中的登录，先发 /手机号登录。")
+            return
+        if not st.get("sms_deadline"):
+            yield Text("还没发短信，先发 /手机号登录（或 /图形验证码）。")
+            return
+        if st["sms_deadline"] < time.time():
+            self._phone_pending.pop(uid, None)
+            yield Text("短信验证码已过 5 分钟有效期，请重新发 /手机号登录。")
+            return
+        code = "".join(str(arg or "").split())
+        if not code:
+            yield Text("用法：/短信验证码 <收到的数字码>")
+            return
+        phone = st["phone"]
+        try:
+            tok = await asyncio.to_thread(dc_phone.login_by_sms, phone, code)
+        except Exception as e:  # noqa: BLE001
+            yield Text("登录失败：%s" % safe_error(e))
+            return
+        self._phone_pending.pop(uid, None)
+        self.save_token(uid, tok)
+        self._phone_store.set(uid, phone)
+        try:
+            harden_file(self.data_dir / "phone.json")
+        except Exception:  # noqa: BLE001
+            pass
+        async for reply in self._after_login(ctx, uid, tok):
+            yield reply
+
+    def _parse_phone(self, arg):
+        """从参数里抠 11 位手机号（容忍空格、横杠、+86）。"""
+        text = re.sub(r"[\s\-()]", "", str(arg or ""))
+        m = re.search(r"(?:\+?86)?(1[3-9]\d{9})", text)
+        return m.group(1) if m else ""
+
+    def _phone_save_graph(self, uid, img):
+        self._clean_tmp()
+        path = self._tmp_path("graph", uid)
+        path.write_bytes(img)
+        return path
+
+    async def _after_login(self, ctx: RequestContext, uid: str, tok):
+        """登录成功后的统一收尾：出个人信息图、建 R12 池。"""
+        try:
+            player = Player(tok)
+            info = await asyncio.to_thread(player.info)
+            info = info if isinstance(info, dict) else {}
+            name = info.get("UserName") or "舞立方玩家"
+            role_id = info.get("UserID") or "-"
+            self.logger.info(
+                "账号绑定：发起者 %s · 角色 %s（%s）· 平台 %s · 方式 手机号",
+                uid, name, role_id, ctx.platform or "unknown")
+            img_path = await self._render(player, "info", uid)
+            try:
+                await asyncio.to_thread(self._r12_update, player)
+            except Exception as e:  # noqa: BLE001
+                self.logger.warning("[dancecube] R12 初始池建立失败：%s", safe_error(e))
+            yield Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n这是你的个人信息："
+                       % (name, role_id))
+            yield Image(str(img_path))
+        except Exception as e:  # noqa: BLE001
+            yield Text("✅ 登录成功，但个人信息生成失败：%s" % safe_error(e))
 
     # ------------------------------------------------------------ 查询
     async def info_card(self, ctx: RequestContext):

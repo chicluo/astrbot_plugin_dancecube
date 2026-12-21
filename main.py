@@ -2,6 +2,9 @@
 
 命令：
   /舞立方登录  —— 生成二维码，仅触发者扫码；成功后记住该 QQ 的 token 并展示个人信息
+  /手机号登录  —— 手机号 + 图形验证码 + 短信验证码登录；不带号码时复用上次用过的
+  /图形验证码  —— 手动补输入图形验证码（OCR 自动识别失败时用）
+  /短信验证码  —— 输入收到的短信码，5 分钟内有效
   /mydc        —— 个人信息图（积分 / 全连率 / 全国排名 / 金币 / 游玩次数 / 天梯）
   /查看        —— 查看他人信息（/查看 <对方ID>），复用 /mydc 的卡片模板；
                   /查看 开|关|状态 管理当前群/私聊的开关（默认关，群聊仅主控可开）
@@ -266,6 +269,24 @@ class DanceCube(star.Star):
     @filter.command("舞立方退出", alias={"dcquit"})
     async def dc_quit(self, event: AstrMessageEvent):
         async for r in self._emit(event, self.service.quit(self._ctx(event))):
+            yield r
+
+    @filter.command("手机号登录", alias={"手机登录", "phonelogin"})
+    async def dc_phone_login(self, event: AstrMessageEvent, arg: str = ""):
+        async for r in self._emit(
+            event, self.service.phone_login(self._ctx(event), arg)):
+            yield r
+
+    @filter.command("图形验证码", alias={"图形码", "graphcode"})
+    async def dc_graph_code(self, event: AstrMessageEvent, arg: str = ""):
+        async for r in self._emit(
+            event, self.service.graph_code(self._ctx(event), arg)):
+            yield r
+
+    @filter.command("短信验证码", alias={"短信码", "smscode"})
+    async def dc_sms_code(self, event: AstrMessageEvent, arg: str = ""):
+        async for r in self._emit(
+            event, self.service.sms_code(self._ctx(event), arg)):
             yield r
 
     @filter.command("mydc", alias={"个人信息"})

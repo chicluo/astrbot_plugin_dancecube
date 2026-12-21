@@ -8,6 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from core import net  # noqa: E402
+from core import phone_login  # noqa: E402
 from core.client import compute_rating, difficulty_name, grade_of  # noqa: E402
 from core.music import MusicLib  # noqa: E402
 from core.safe import safe_cell, safe_error  # noqa: E402
@@ -93,6 +94,68 @@ class TestSearch(unittest.TestCase):
         ]
         out = lib._search(records, "ab")
         self.assertEqual([r["musicId"] for r in out], [2, 1, 3])
+
+
+class TestPhoneMask(unittest.TestCase):
+    # 13800138000 是公开的移动测试号，不指向任何真实用户
+    def test_mask(self):
+        self.assertEqual(phone_login.mask_phone("13800138000"), "138****8000")
+
+    def test_mask_weird(self):
+        # 不是 11 位就整体打码，不能把数字漏出去
+        for v in ("", "1", "abcdefghijk", None):
+            self.assertEqual(phone_login.mask_phone(v), "***")
+
+    def test_valid(self):
+        self.assertTrue(phone_login.valid_phone("13800138000"))
+        self.assertFalse(phone_login.valid_phone("1380013800"))
+        self.assertFalse(phone_login.valid_phone("23800138000"))
+        self.assertFalse(phone_login.valid_phone("1380013800a"))
+        self.assertFalse(phone_login.valid_phone(""))
+
+
+class TestGraphRules(unittest.TestCase):
+    """图形码的两条硬约束：长度 5、字符集十六进制。"""
+
+    def setUp(self):
+        self._saved = phone_login._ocr
+        self._saved_tried = phone_login._ocr_tried
+
+        class _Fake:
+            def __init__(self, text):
+                self.text = text
+
+            def classification(self, _img):
+                return self.text
+
+        self._Fake = _Fake
+        phone_login._ocr_tried = True
+
+    def tearDown(self):
+        phone_login._ocr = self._saved
+        phone_login._ocr_tried = self._saved_tried
+
+    def _recognize(self, text):
+        phone_login._ocr = self._Fake(text)
+        return phone_login.recognize_graph(b"x")
+
+    def test_ok(self):
+        self.assertEqual(self._recognize("1e426"), "1e426")
+        self.assertEqual(self._recognize("A0F00".lower()), "a0f00")
+
+    def test_short_rejected(self):
+        # 实测漏字全在末位，宁可要人重输也不拿错码去试
+        self.assertEqual(self._recognize("6590"), "")
+        self.assertEqual(self._recognize(""), "")
+
+    def test_out_of_charset_rejected(self):
+        self.assertEqual(self._recognize("1e42o"), "")   # 字母 o 不在字符集
+        self.assertEqual(self._recognize("1e42g"), "")   # g 也不在
+        self.assertEqual(self._recognize("1e 42"), "")   # 空格不该出现
+
+    def test_no_engine(self):
+        phone_login._ocr = None
+        self.assertEqual(phone_login.recognize_graph(b"x"), "")
 
 
 if __name__ == "__main__":
