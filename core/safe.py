@@ -10,6 +10,9 @@ _PATH_RE = re.compile(r"(?:[A-Za-z]:)?[/\\](?:[\w.\-]+[/\\])+[\w.\-]+")
 # 插件内的相对路径：core/out/x.json、data/a.json
 _REL_PATH_RE = re.compile(r"\b(?:core|data|tests|plugin_data)[/\\][\w.\-/\\]+")
 _TOKEN_RE = re.compile(r"(?i)(access_)?token")
+# 大陆 11 位手机号。错误文案可能把请求参数原样带出来（比如服务端回
+# 「手机号 13x… 未注册」），一律抹成 [号码]——连打码形式都不留。
+_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 
 
 def safe_cell(value):
@@ -32,4 +35,5 @@ def safe_error(exc, limit=160):
     msg = _REL_PATH_RE.sub("[路径]", msg)  # 先处理插件内相对路径
     msg = _PATH_RE.sub("[路径]", msg)  # 再吃绝对路径，避免 token.json 被拆成 token.[路径]
     msg = _TOKEN_RE.sub("[凭证]", msg)
+    msg = _PHONE_RE.sub("[号码]", msg)
     return msg[:limit]

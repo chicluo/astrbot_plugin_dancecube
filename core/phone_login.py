@@ -19,6 +19,7 @@
 """
 import base64
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +37,14 @@ UA = (
 GRAPH_CHARSET = "0123456789abcdef"
 GRAPH_LEN = 5
 
+# 号码一律不外露：回显文案、异常文本、日志都过 scrub。
+_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+
+
+def scrub(text):
+    """把文本里的 11 位号码抹成 `[号码]`；连打码形式都不给。"""
+    return _PHONE_RE.sub("[号码]", str(text or ""))
+
 
 def _http(url, data=None, timeout=25):
     headers = {"User-Agent": UA}
@@ -50,7 +59,8 @@ def _http(url, data=None, timeout=25):
     except urllib.error.HTTPError as e:
         return e.code, e.read(net.MAX_API_BYTES + 1)
     except Exception as e:  # noqa: BLE001
-        return 0, ("%s: %s" % (type(e).__name__, e)).encode()
+        # 异常文本可能带出请求 URL（里面有手机号），先抹一遍再交出去
+        return 0, scrub("%s: %s" % (type(e).__name__, e)).encode()
 
 
 def _message(raw):
@@ -70,10 +80,10 @@ def _message(raw):
             for k in ("Message", "message", "error_description", "error"):
                 v = d.get(k)
                 if v:
-                    return hints.get(str(v), str(v))
+                    return scrub(hints.get(str(v), str(v)))
     except ValueError:
         pass
-    return raw.decode("utf-8", "replace")[:120].strip() or "服务端未返回原因"
+    return scrub(raw.decode("utf-8", "replace")[:120].strip()) or "服务端未返回原因"
 
 
 def valid_phone(phone):

@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import NullLogger
+from .safe import safe_error
 
 
 class PhoneStore:
@@ -27,7 +28,8 @@ class PhoneStore:
             return {}
         except (OSError, ValueError) as e:
             self.logger.warning(
-                "[dancecube] 记住的手机号读取失败（%s）：%s", self.path.name, e)
+                "[dancecube] 记住的手机号读取失败（%s）：%s",
+                self.path.name, safe_error(e))
             return {}
 
     def _save(self, data):

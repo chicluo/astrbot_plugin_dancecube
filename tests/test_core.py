@@ -39,6 +39,17 @@ class TestSafeError(unittest.TestCase):
         self.assertIn("[路径]", msg)
         self.assertNotIn("musiclib", msg)
 
+    def test_phone_masked(self):
+        # 号码连打码形式都不留
+        msg = safe_error(ValueError("手机号 13800138000 未注册"))
+        self.assertIn("[号码]", msg)
+        self.assertNotIn("13800138000", msg)
+
+    def test_phone_in_url_masked(self):
+        msg = safe_error(ValueError("http://x/GetSMSCode?phone=13800138000&graphCode=ab"))
+        self.assertIn("[号码]", msg)
+        self.assertNotIn("13800138000", msg)
+
 
 class TestHostAllowed(unittest.TestCase):
     def test_allowed(self):
@@ -112,6 +123,15 @@ class TestPhoneMask(unittest.TestCase):
         self.assertFalse(phone_login.valid_phone("23800138000"))
         self.assertFalse(phone_login.valid_phone("1380013800a"))
         self.assertFalse(phone_login.valid_phone(""))
+
+    def test_scrub(self):
+        self.assertEqual(phone_login.scrub("号码 13800138000 出错"), "号码 [号码] 出错")
+        self.assertEqual(phone_login.scrub("?phone=13800138000&x=1"), "?phone=[号码]&x=1")
+        self.assertEqual(phone_login.scrub("两个 13912345678 和 13800138001"),
+                         "两个 [号码] 和 [号码]")
+        # 不像手机号的数字不该被误伤
+        self.assertEqual(phone_login.scrub("1380013800"), "1380013800")
+        self.assertEqual(phone_login.scrub(""), "")
 
 
 class TestGraphRules(unittest.TestCase):
