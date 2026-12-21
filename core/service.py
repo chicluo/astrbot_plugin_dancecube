@@ -759,9 +759,8 @@ class DanceCubeService:
             return
         if not remembered and ctx.is_group:
             yield Text(
-                "首次用手机号登录请在私聊里发：/手机号登录 %s\n"
-                "登录成功后会记住这个号码，之后在群里直接发 /手机号登录 就能复用。"
-                % dc_phone.mask_phone(phone))
+                "首次用手机号登录请在私聊里发：/手机号登录 <11 位手机号>\n"
+                "登录成功后会记住这个号码，之后在群里直接发 /手机号登录 就能复用。")
             return
         cfg = self._cfg(ctx)
         if as_bool(cfg.get("login_admin_only"), False):
