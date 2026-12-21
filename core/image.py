@@ -558,16 +558,27 @@ def build(player, mode="b15", lv=12):
 
     if mode == "both":
         b15 = player.best(15)
-        r15 = player.recent_songs(15)
-        top = max([s["rating"] for s in b15 + r15] + [1])
+        if other_view:
+            # 他人拿不到 GetLastPlay（只认 token 本人），没有逐局的 R15：
+            # 退回全量成绩里的 RecordTime，口径是「最近更新成绩的 15 首」，
+            # 所以标题写 N15，别让人误以为是最近 15 局。
+            latest = player.newest(15)
+            latest_title = "N15 最新记录"
+            # 副标题别太长：右边的免责声明从标题后 18px 起画，撑长会压上去
+            latest_sub = "最近更新的 15 首 · 01 为最新"
+        else:
+            latest = player.recent_songs(15)
+            latest_title = "R15 最近游玩"
+            latest_sub = "最近 15 局 · 01 为最新"
+        top = max([s["rating"] for s in b15 + latest] + [1])
         row_h = 42
         b15_avg = sum(s["rating"] for s in b15) / len(b15) if b15 else 0
-        r15_avg = sum(s["rating"] for s in r15) / len(r15) if r15 else 0
+        latest_avg = sum(s["rating"] for s in latest) / len(latest) if latest else 0
         sections = [
             ("B15 战力分析", "最佳 15 首 · 仅官谱 · 合计 %d · 平均 %.1f" % (
                 sum(s["rating"] for s in b15), b15_avg), b15),
-            ("R15 最近游玩", "最近 15 局 · 01 为最新 · 合计 %d · 平均 %.1f" % (
-                sum(s["rating"] for s in r15), r15_avg), r15),
+            (latest_title, "%s · 合计 %d · 平均 %.1f" % (
+                latest_sub, sum(s["rating"] for s in latest), latest_avg), latest),
         ]
         title_mode = "both"
     elif mode == "b15":

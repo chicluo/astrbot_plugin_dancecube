@@ -802,8 +802,9 @@ class DanceCubeService:
         if target and not self.other_query_allowed(ctx):
             yield Text(self._other_query_hint(ctx))
             return
-        if target and mode in ("both", "r12"):
-            yield Text("r15不可用，建议查询b30。")
+        if target and mode == "r12":
+            # R12 池是拿本人逐局流水滚出来的，他人没有池，也不该共用
+            yield Text("r12靠本账号的历史成绩建池，他人不可用。")
             return
         player, err = await self._player(ctx)
         if not player:
