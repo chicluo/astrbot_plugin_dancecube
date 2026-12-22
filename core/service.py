@@ -543,7 +543,8 @@ class DanceCubeService:
             return None, "操作太频繁，请 %d 秒后再试。" % wait
         tok = self.load_token(ctx.user_id)
         if not tok:
-            return None, "你还没有登录舞立方。\n请先发送 /舞立方登录 扫码。"
+            return None, ("你还没有登录舞立方。\n"
+                          "请发送 /舞立方登录 扫码，或用 /手机号登录。")
         try:
             player = Player(tok)
             status, info = await asyncio.to_thread(player.info_raw)
@@ -554,7 +555,9 @@ class DanceCubeService:
         # 只有明确的认证失败才删 token；网络抖动保留凭证
         if status in (401, 403):
             self.drop_token(ctx.user_id)
-            return None, "你的登录凭证已失效，请重新发送 /舞立方登录 扫码。"
+            # 只清 token，记住的手机号留着——用户没主动退出，直接 /手机号登录 就能回来
+            return None, ("你的登录凭证已失效，请重新发送 /舞立方登录 扫码，"
+                          "或用 /手机号登录。")
         if status == 0:
             return None, "连接舞立方失败（网络超时），请稍后再试。"
         return None, "舞立方接口返回异常（HTTP %s），请稍后再试。" % status
@@ -700,8 +703,15 @@ class DanceCubeService:
     async def quit(self, ctx: RequestContext):
         if not self.allowed(ctx):
             return
-        if self.drop_token(ctx.user_id):
-            yield Text("退出成功")
+        # 主动退出 = 用户不想留痕迹：token 和记住的手机号一起清。
+        # 注意别和 `_player` 里的「token 失效」混为一谈——那种情况只删 token，
+        # 手机号留着让人能直接 /手机号登录 回来。
+        dropped = self.drop_token(ctx.user_id)
+        forgotten = self._phone_store.drop(ctx.user_id)
+        if dropped:
+            yield Text("退出成功" + ("，已一并清除记住的手机号。" if forgotten else ""))
+        elif forgotten:
+            yield Text("您未登录，已清除记住的手机号。")
         else:
             yield Text("您未登录，无需退出")
 
