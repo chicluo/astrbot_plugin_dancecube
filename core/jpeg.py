@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """纯 Python 的 baseline JPEG 解码，够用来解游戏账号头像。
 
-为什么自己写：绘图的 raster 模块不想拉 Pillow，但头像（`HeadimgURL`）指向的是
+为什么自己写：绘图的 raster 模块不想引入图像库依赖，但头像（`HeadimgURL`）指向的是
 微信头像 CDN（qlogo.cn），一律 JPEG。少这一块就等于所有玩家都变成首字母圆圈。
 
 范围：baseline / extended sequential（SOF0/SOF1）、Huffman、任意采样因子

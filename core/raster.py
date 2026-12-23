@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""零依赖位图与绘图内核，提供 PIL 的一个兼容子集。
+"""零依赖位图与绘图内核，提供常用图像库的一个兼容子集。
 
-为什么要它：Pillow 是 C 扩展依赖，市场扫描器会因为 Pillow 的 CVE 报插件风险
+为什么要它：图像库是 C 扩展依赖，市场扫描器会因为它的 CVE 报插件风险
 （见 HANDOVER 17.8）。那类告警大多与本插件无关，但既然只需要「画个 PNG」这点
 能力，就没必要背一个 C 扩展——用 `zlib` + 手写 TrueType 解析就够了。
 
@@ -641,7 +641,7 @@ def _c4(c):
 class Image:
     """RGBA 位图。data 是 bytearray，(w*h*4)。"""
 
-    # 对齐 PIL：采样常量挂在 Image 上
+    # 采样常量挂在 Image 上，和常用图像库的用法一致
     NEAREST = NEAREST
     BILINEAR = BILINEAR
     LANCZOS = LANCZOS
@@ -812,7 +812,7 @@ class Image:
         src = im.data
         dst = self.data
         mdata = mask.data if mask is not None else None
-        # PIL 允许把整张 RGBA 图当 mask 传（取它的 alpha）；L 模式取灰度
+        # mask 可以是整张 RGBA 图（取其 alpha），也可以是单通道灰度
         m_alpha = mask is not None and getattr(mask, "mode", "L") != "L"
         mw = mask.width if mask is not None else sw
         mh = mask.height if mask is not None else sh
@@ -1070,7 +1070,7 @@ _PI2 = 6.283185307179586
 
 
 def _points(xy):
-    """PIL 的坐标既可以是 [(x, y), ...]，也可以是平铺的 [x, y, x, y, ...]，两种都收。"""
+    """坐标既可以是 [(x, y), ...]，也可以是平铺的 [x, y, x, y, ...]，两种都收。"""
     if not xy:
         return []
     first = xy[0]
@@ -1263,7 +1263,7 @@ class ImageDraw:
 
     @staticmethod
     def Draw(im):
-        """对齐 PIL 的 ImageDraw.Draw(im) 用法。"""
+        """对齐 ImageDraw.Draw(im) 的用法。"""
         return ImageDraw(im)
 
     # ---------------------------------------------------------- 文字

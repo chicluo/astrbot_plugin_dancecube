@@ -20,7 +20,7 @@ import sys
 from datetime import datetime
 
 # 绘图走自带的 raster（零依赖，见 core/raster.py 开头的说明）。
-# 它只实现本插件用到的那个子集，接口对齐 PIL，所以下面代码不用改。
+# 它只实现本插件用到的那个子集，接口与常用图像库一致，所以下面代码不用改。
 from .raster import Image, ImageDraw, ImageFilter, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))

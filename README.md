@@ -123,9 +123,9 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-23）：
 
-- 8,654 次请求
-- Token 合计约 **30.28 亿**（自费 19.39 亿 ／ 免费线路 10.89 亿）
-- 约 **¥54.74**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 8,685 次请求
+- Token 合计约 **30.40 亿**（自费 19.51 亿 ／ 免费线路 10.89 亿）
+- 约 **¥54.80**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
 - 口径：先用 `tool/call` 里出现的项目路径判断每一轮属于哪个项目，再按 `model/selection` 挑出自费线路计费；modelscope、trae 等免费线路的 token 不折算成钱
 
 ## 许可证
@@ -138,7 +138,7 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 > 说明：2026-11-17 之前以 MIT 发布的版本仍按当时的 MIT 授权，从本次变更（commit「docs: 许可证改为 PolyForm Noncommercial」）之后的版本起适用上述许可证。
 
-> 依赖许可：openpyxl（MIT）、tinytag（MIT）、OpenCC（Apache-2.0），均为宽松许可，与本项目许可证不冲突，打包分发也不会引入传染性条款。**绘图不依赖 Pillow**——PNG 编解码、字体解析、光栅化和 JPEG 解码都是插件自带的（`core/raster.py`、`core/jpeg.py`）。（早期版本用的 mutagen 是 GPL-2.0-or-later，已替换；简繁互搜曾用 zhconv，因转换表源自 MediaWiki 的 GPLv2+，已换成 OpenCC。）
+> 依赖许可：openpyxl（MIT）、tinytag（MIT）、OpenCC（Apache-2.0），均为宽松许可，与本项目许可证不冲突，打包分发也不会引入传染性条款。**绘图不引入图像库依赖**——PNG 编解码、字体解析、光栅化和 JPEG 解码都是插件自带的（`core/raster.py`、`core/jpeg.py`）。（早期版本用的 mutagen 是 GPL-2.0-or-later，已替换；简繁互搜曾用 zhconv，因转换表源自 MediaWiki 的 GPLv2+，已换成 OpenCC。）
 
 ## 免责声明
 
