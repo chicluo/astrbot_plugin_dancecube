@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""零依赖位图与绘图内核，提供常用图像库的一个兼容子集。
+"""零依赖位图与绘图内核，提供 PIL 的一个兼容子集。
 
-为什么要它：图像库是 C 扩展依赖，市场扫描器会因为它的 CVE 报插件风险
+为什么要它：Pillow 是 C 扩展依赖，市场扫描器会因为 Pillow 的 CVE 报插件风险
 （见 HANDOVER 17.8）。那类告警大多与本插件无关，但既然只需要「画个 PNG」这点
 能力，就没必要背一个 C 扩展——用 `zlib` + 手写 TrueType 解析就够了。
 
@@ -510,16 +510,20 @@ def _load_font(path, index=0):
 class ImageFont:
     """一个字号下的字体对象。字形位图按字符缓存，同字号复用。"""
 
-    def __init__(self, font, size):
+    def __init__(self, font, size, gamma=None, curve_steps=16):
         self._f = font
         self.size = size
         self._scale = size / float(font.upem)
         self.ascent = int(font.ascender * self._scale + 0.5)
         self.descent = int(-font.descender * self._scale + 0.5)
         self._cache = {}
-        # 小字号没有 hinting 会发灰（笔画不满一个像素），按字号补 gamma。
-        # 36px 以上笔画本来就实，不动。
-        g = max(0.55, min(1.0, size / 36.0))
+        self._curve_steps = curve_steps
+        # gamma 补偿默认关闭。曾经为"小字发灰"补到 0.55~0.7，实测反而让笔画
+        # 整体变粗、粗细不均——因为它是把半透明边缘提亮，等于给每个字加了一圈
+        # 外扩。真正让笔画变实的是精确面积覆盖（见 _raster），gamma 只是掩盖。
+        # 只有极小字号（≤14px）才补一点点，那里笔画确实不满一个像素。
+        g = (max(0.85, min(1.0, size / 14.0)) if size <= 14 else 1.0) \
+            if gamma is None else gamma
         self._lut = None if g >= 1.0 else _gamma_lut(g)
 
     @classmethod
@@ -544,7 +548,7 @@ class ImageFont:
             self._cache[ch] = (None, 0, 0, 0, 0, int(f.advance(0) * self._scale + 0.5))
             return self._cache[ch]
         adv = int(f.advance(gid) * self._scale + 0.5)
-        polys = _flatten(f.contours(gid))
+        polys = _flatten(f.contours(gid), self._curve_steps)
         if not polys:
             self._cache[ch] = (None, 0, 0, 0, 0, adv)
             return self._cache[ch]
@@ -641,7 +645,7 @@ def _c4(c):
 class Image:
     """RGBA 位图。data 是 bytearray，(w*h*4)。"""
 
-    # 采样常量挂在 Image 上，和常用图像库的用法一致
+    # 对齐 PIL：采样常量挂在 Image 上
     NEAREST = NEAREST
     BILINEAR = BILINEAR
     LANCZOS = LANCZOS
@@ -812,7 +816,7 @@ class Image:
         src = im.data
         dst = self.data
         mdata = mask.data if mask is not None else None
-        # mask 可以是整张 RGBA 图（取其 alpha），也可以是单通道灰度
+        # PIL 允许把整张 RGBA 图当 mask 传（取它的 alpha）；L 模式取灰度
         m_alpha = mask is not None and getattr(mask, "mode", "L") != "L"
         mw = mask.width if mask is not None else sw
         mh = mask.height if mask is not None else sh
@@ -971,8 +975,11 @@ def _blur_image(im, radius):
         return im.copy()
     w, h = im.width, im.height
     # 大半径先降采样，模糊完再放大——模糊本身丢高频，降采样几乎无损
+    # 但放大是最近邻，降采样倍数就等于色块边长：32 倍时能明显看出方格。
+    # 压到 8 倍（8px 块）肉眼基本看不出，再往下压卷积核就要 61 宽，反而慢 5 秒。
     shrink = 1
-    while radius / shrink > 6 and w // (shrink * 2) >= 8 and h // (shrink * 2) >= 8:
+    while (radius / shrink > 6 and shrink < 8
+           and w // (shrink * 2) >= 8 and h // (shrink * 2) >= 8):
         shrink *= 2
     if shrink == 1:
         small = im
@@ -1070,7 +1077,7 @@ _PI2 = 6.283185307179586
 
 
 def _points(xy):
-    """坐标既可以是 [(x, y), ...]，也可以是平铺的 [x, y, x, y, ...]，两种都收。"""
+    """PIL 的坐标既可以是 [(x, y), ...]，也可以是平铺的 [x, y, x, y, ...]，两种都收。"""
     if not xy:
         return []
     first = xy[0]
@@ -1263,7 +1270,7 @@ class ImageDraw:
 
     @staticmethod
     def Draw(im):
-        """对齐 ImageDraw.Draw(im) 的用法。"""
+        """对齐 PIL 的 ImageDraw.Draw(im) 用法。"""
         return ImageDraw(im)
 
     # ---------------------------------------------------------- 文字
@@ -1324,7 +1331,8 @@ class ImageDraw:
                 continue
             bmp, bw, bh, ox, oy, adv = g
             if bmp is not None:
-                _paint(im, bmp, bw, bh, int(pen) + ox, int(base) + oy, color)
+                # 用 round 而不是 int：int 一律截断，等于整体左移半像素，边界会糊
+                _paint(im, bmp, bw, bh, round(pen) + ox, round(base) + oy, color)
             pen += adv
 
     # ---------------------------------------------------------- 形状

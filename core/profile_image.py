@@ -106,12 +106,12 @@ def _card(d, y, h, title, sub=""):
     rounded(d, (M, y, W - M, y + h), 20, (255, 255, 255, 16))
     text(d, (M + 22, y + 16), title, font=font(F_BOLD, 25))
     if sub:
-        text(d, (W - M - 22, y + 22), sub, font(F_LIGHT, 16), fill=C_DIM, anchor="ra")
+        text(d, (W - M - 22, y + 22), sub, font(F_REG, 16), fill=C_DIM, anchor="ra")
     return y + h
 
 
 def draw_grade_stats(d, y, played, missing="已隐藏"):
-    """评级分布，一排 5 框：AP / SSS(不含AP) / SS / S / FC。
+    """评级分布，一排 5 框：AP / SSS(不含AP) / SS / S / FC(不含AP)。
 
     AP 和 FC 是「是否满分/全连」的维度，SSS/SS/S 是完成度维度，两者并列；
     A 及以下不单独占格（统计意义不大），想看细的用 /myrtap30。
@@ -119,7 +119,7 @@ def draw_grade_stats(d, y, played, missing="已隐藏"):
     """
     if played is None:
         draw_stats(d, y, [(n, missing) for n in
-                          ("AP", "SSS(不含AP)", "SS", "S", "FC")])
+                          ("AP", "SSS(不含AP)", "SS", "S", "FC(不含AP)")])
         return y + 84
     gc = _grade_counts(played)
     no = sum(1 for s in played if int(s.get("ownerType") or 0) == 1 and s.get("grade") == "FC")
@@ -129,7 +129,7 @@ def draw_grade_stats(d, y, played, missing="已隐藏"):
         ("SSS(不含AP)", _fmt_pair(gc["SSS"])),
         ("SS", _fmt_pair(gc["SS"])),
         ("S", _fmt_pair(gc["S"])),
-        ("FC", _fmt_pair((no, nu))),
+    ("FC(不含AP)", _fmt_pair((no, nu))),
     ]
     draw_stats(d, y, boxes)
     return y + 84

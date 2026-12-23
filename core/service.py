@@ -582,6 +582,15 @@ class DanceCubeService:
         return await asyncio.to_thread(dc_image.prefetch_avatar, url,
                                        dc_image.AVATAR_SIZE)
 
+    async def _render_hint(self, player: Player) -> str:
+        """出图前的提示文案。实测从下指令到收到图有十秒左右，得先说一声。
+
+        头像要现解就说得更具体，否则用通用说法。
+        """
+        if await self._avatar_heavy(player):
+            return "头像首次解码中，正在生成图片…"
+        return "正在生成图片，请稍等。"
+
     async def _render(self, player: Player, mode: str, uid: str,
                       newest: bool = False) -> Path:
         if mode == "info":
@@ -703,23 +712,18 @@ class DanceCubeService:
                     uid, name, role_id, ctx.platform or "unknown",
                 )
                 heavy = await self._avatar_heavy(player)
-                if heavy:
-                    # 先单独说一声：要现解好一张头像才能出图，别让人干等
-                    await self._notify(ctx, [Text(
-                        "✅ 登录成功！已绑定角色：%s（ID %s）。\n"
-                        "头像首次解码中，正在生成个人信息图…" % (name, role_id))])
+                # 先单独说一声：出图要几秒到十几秒，别让人干等
+                await self._notify(ctx, [Text(
+                    "✅ 登录成功！已绑定角色：%s（ID %s）。\n" % (name, role_id)
+                    + ("头像首次解码中，正在生成个人信息图…" if heavy
+                       else "正在生成个人信息图，请稍等…"))])
                 img_path = await self._render(player, "info", uid)
                 # 新绑定的号先把 R12 初始池建好，后面 /myrtr12 直接有数据
                 try:
                     await asyncio.to_thread(self._r12_update, player)
                 except Exception as e:  # noqa: BLE001
                     self.logger.warning("[dancecube] R12 初始池建立失败：%s", safe_error(e))
-                if heavy:
-                    replies = [Image(str(img_path))]
-                else:
-                    note = ("✅ 登录成功！已绑定角色：%s（ID %s）。\n"
-                            "这是你的个人信息：" % (name, role_id))
-                    replies = [Text(note), Image(str(img_path))]
+                replies = [Image(str(img_path))]
             except Exception as e:  # noqa: BLE001
                 replies = [Text("✅ 登录成功，但个人信息生成失败：%s" % safe_error(e))]
             await self._notify(ctx, replies)
@@ -953,18 +957,15 @@ class DanceCubeService:
                 "账号绑定：发起者 %s · 角色 %s（%s）· 平台 %s · 方式 手机号",
                 uid, name, role_id, ctx.platform or "unknown")
             heavy = await self._avatar_heavy(player)
-            if heavy:
-                yield Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n"
-                           "头像首次解码中，正在生成个人信息图…" % (name, role_id),
-                           flush=True)
+            yield Text(
+                "✅ 登录成功！已绑定角色：%s（ID %s）。\n" % (name, role_id)
+                + ("头像首次解码中，正在生成个人信息图…" if heavy
+                   else "正在生成个人信息图，请稍等…"), flush=True)
             img_path = await self._render(player, "info", uid)
             try:
                 await asyncio.to_thread(self._r12_update, player)
             except Exception as e:  # noqa: BLE001
                 self.logger.warning("[dancecube] R12 初始池建立失败：%s", safe_error(e))
-            if not heavy:
-                yield Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n这是你的个人信息："
-                           % (name, role_id))
             yield Image(str(img_path))
         except Exception as e:  # noqa: BLE001
             yield Text("✅ 登录成功，但个人信息生成失败：%s" % safe_error(e))
@@ -978,6 +979,7 @@ class DanceCubeService:
             yield Text(err)
             return
         try:
+            yield Text(await self._render_hint(player), flush=True)
             path = await self._render(player, "info", ctx.user_id)
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
@@ -1062,8 +1064,7 @@ class DanceCubeService:
             if not info.get("UserID"):
                 yield Text("没有找到 ID 为 %s 的玩家。" % target)
                 return
-            if await self._avatar_heavy(other):
-                yield Text("头像首次解码中，请稍候…", flush=True)
+            yield Text(await self._render_hint(other), flush=True)
             path = await self._render(other, "info", ctx.user_id)
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
@@ -1120,6 +1121,7 @@ class DanceCubeService:
                                "正在计算中，请约 10 秒后再试。")
                     return
                 pool = await asyncio.to_thread(self._r12_update, player)
+                yield Text("正在生成图片，请稍等。", flush=True)
                 img = await asyncio.to_thread(build_r12, player, pool)
                 out = self._tmp_path("r12", ctx.user_id)
                 await asyncio.to_thread(img.save, str(out), "PNG")
@@ -1128,8 +1130,7 @@ class DanceCubeService:
                 await asyncio.to_thread(self._snapshot_ratio, player, "r12")
                 yield Image(str(out))
                 return
-            if await self._avatar_heavy(player):
-                yield Text("头像首次解码中，请稍候…", flush=True)
+            yield Text(await self._render_hint(player), flush=True)
             path = await self._render(player, mode, ctx.user_id, newest=newest)
             if not target or is_self:
                 # 别人的号不写战力快照；末尾填自己 ID 的仍算自己的号

@@ -1,7 +1,7 @@
 # Python 需要 3.10 或更高：代码里用了 `object | None` 这种 3.10 的联合类型注解，
 # AstrBot 4.9.2 的 requires-python 本身也是 >=3.10。
 #
-# 绘图不引入图像库依赖：core/raster.py 自己实现了 PNG 编解码、TrueType 解析、
+# 绘图不再依赖 Pillow：core/raster.py 自己实现了 PNG 编解码、TrueType 解析、
 # 字形光栅化与常用绘制原语，core/jpeg.py 自己解 baseline JPEG（头像用）。
 openpyxl>=3.1,<4
 tinytag>=2.0,<3

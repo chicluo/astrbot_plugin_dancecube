@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """纯 Python 的 baseline JPEG 解码，够用来解游戏账号头像。
 
-为什么自己写：绘图的 raster 模块不想引入图像库依赖，但头像（`HeadimgURL`）指向的是
+为什么自己写：绘图的 raster 模块不想拉 Pillow，但头像（`HeadimgURL`）指向的是
 微信头像 CDN（qlogo.cn），一律 JPEG。少这一块就等于所有玩家都变成首字母圆圈。
 
 范围：baseline / extended sequential（SOF0/SOF1）、Huffman、任意采样因子
@@ -64,38 +64,57 @@ def jpeg_size(data):
 
 
 class _BitReader:
-    """熵编码段读位。遇到 0xFF00 是填充字节，0xFFD0-D7 是 RST。"""
+    """熵编码段读位。
 
-    __slots__ = ("d", "p", "acc", "n")
+    JPEG 允许在压缩数据里插「重启标记」（RST0-RST7，配合 DRI 段），目的是让
+    解码器能从中途恢复。标记出现的位置由 MCU 间隔决定，**必须由解码循环在
+    MCU 边界处主动对齐并跳过**——读位器自己吞掉它就会导致后续位流整体错位，
+    表现为「上半张正常、下半张纯灰」。
+
+    这里跟踪每个读入字节的源位置（marks），align() 时把预读但没用到的字节
+    精确回退，再让调用方去跳过标记。
+    """
+
+    __slots__ = ("d", "p", "acc", "n", "marks", "eof")
 
     def __init__(self, data, pos):
         self.d = data
         self.p = pos
         self.acc = 0
         self.n = 0
+        self.marks = []
+        self.eof = False
 
     def _fill(self):
         d = self.d
         if self.p >= len(d):
+            self.eof = True
             self.acc = (self.acc << 8) | 0xFF
             self.n += 8
             return
+        start = self.p
         b = d[self.p]
         self.p += 1
         if b == 0xFF:
             nxt = d[self.p] if self.p < len(d) else 0
             if nxt == 0x00:
-                self.p += 1
-            elif 0xD0 <= nxt <= 0xD7:
-                # 重启标记，不该在取位里撞上；跳过
-                self.p += 1
-                b = d[self.p] if self.p < len(d) else 0
-                self.p += 1
+                self.p += 1              # 字节填充，0xFF 是有效数据
+            else:
+                # 撞上标记（RST 或 EOI）。数据到头了，把位置退回到 FF 之前，
+                # 交给 align() + 调用方处理，绝不能在这里吞掉它。
+                self.p = start
+                self.eof = True
+                self.acc = (self.acc << 8) | 0xFF
+                self.n += 8
+                return
         self.acc = ((self.acc << 8) | b) & 0xFFFFFFFF
         self.n += 8
+        self.marks.append(start)
 
     def bits(self, n):
         while self.n < n:
+            if self.eof:
+                return 0
             self._fill()
         self.n -= n
         v = (self.acc >> self.n) & ((1 << n) - 1)
@@ -105,8 +124,10 @@ class _BitReader:
         fast = table[1] if isinstance(table, tuple) else None
         table = table[0] if isinstance(table, tuple) else table
         if fast is not None:
-            while self.n < 8:
+            while self.n < 8 and not self.eof:
                 self._fill()
+            if self.n < 8:
+                return 0
             hit = fast.get((self.acc >> (self.n - 8)) & 0xFF)
             if hit is not None:
                 self.n -= hit[1]
@@ -120,7 +141,17 @@ class _BitReader:
         return 0
 
     def align(self):
+        """丢到字节边界，并把预读但没用到的整字节退回源位置。"""
         self.n -= self.n % 8
+        back = self.n // 8
+        for _ in range(back):
+            if self.marks:
+                self.p = self.marks.pop()
+            else:
+                break
+        self.acc = 0
+        self.n = 0
+        self.eof = False
 
 
 def _parse_dqt(seg, qt):
@@ -278,8 +309,10 @@ def _parse_sof(seg):
     hmax = max(c["h"] for c in comps) or 1
     vmax = max(c["v"] for c in comps) or 1
     for c in comps:
-        c["bw"] = -(-(w * c["h"] // hmax) // 8)   # 该分量的块列数
-        c["bh"] = -(-(h * c["v"] // vmax) // 8)
+        # 该分量的块列数/行数。极窄图（宽或高只有 1 像素）会让 ceil 算成 0，
+        # 后面索引就崩；至少留 1 块。
+        c["bw"] = max(1, -(-(w * c["h"] // hmax) // 8))
+        c["bh"] = max(1, -(-(h * c["v"] // vmax) // 8))
         c["pw"] = c["bw"] * 8                      # 补齐后像素尺寸
         c["ph"] = c["bh"] * 8
         c["plane"] = [0] * (c["pw"] * c["ph"])
@@ -321,14 +354,14 @@ def _decode_scan(data, pos, frame, qt, ht, restart, sos, dc_only=False):
         for mx in range(mcux):
             if rst and n and n % rst == 0:
                 br.align()
-                # 跳 RST 标记
+                # align() 已把预读的整字节退回，这里 p 应当正对着 RST 标记。
+                # 万一是别的标记（损坏数据），顺着往前找到下一个 RST。
                 while br.p < len(data) - 1:
                     if data[br.p] == 0xFF and 0xD0 <= data[br.p + 1] <= 0xD7:
                         br.p += 2
                         break
                     br.p += 1
-                br.acc = 0
-                br.n = 0
+                br.marks.clear()
                 for k in preds:
                     preds[k] = 0
             n += 1

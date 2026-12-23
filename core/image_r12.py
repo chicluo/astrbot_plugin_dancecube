@@ -38,7 +38,7 @@ def draw_formula_card(d, y, b15_sum, pool_sum, pred, official, gap=False):
     _im.text(d, (bx + 26, y + 31), "BETA", font=_im.font(F_BOLD, 14),
              fill=(255, 165, 110), anchor="mm")
     _im.text(d, (W - M - 24, y + 22), "池 %d / %d" % (POOL_N, POOL_N),
-             font=_im.font(F_LIGHT, 16), fill=C_DIM, anchor="ra")
+             font=_im.font(F_REG, 16), fill=C_DIM, anchor="ra")
 
     fy = y + 56
     _im.text(d, (M + 24, fy), "LvRatio = int( ( B15_sum + R12_sum ) / %d )" % (B15_N + POOL_N),
@@ -70,7 +70,7 @@ def draw_formula_card(d, y, b15_sum, pool_sum, pred, official, gap=False):
         note = "※ 每出一次战力分析图都会把新打的局滚进池子；持续使用结果会越来越准。"
         note_col = C_ACCENT2
     _im.text(d, (M + 24, y + h - 32), note,
-             font=_im.font(F_LIGHT, 16), fill=note_col)
+             font=_im.font(F_REG, 16), fill=note_col)
     return y + h
 
 
@@ -80,11 +80,11 @@ def draw_pool_table(d, y, pool, official):
     _card(d, y, h)
     _im.text(d, (M + 24, y + 16), "R12 池内曲目", font=_im.font(F_BOLD, 25))
     _im.text(d, (W - M - 24, y + 22), "战力降序 · 只统计官谱、ACC≥70",
-             font=_im.font(F_LIGHT, 16), fill=C_DIM, anchor="ra")
+             font=_im.font(F_REG, 16), fill=C_DIM, anchor="ra")
 
     # 表头
     hy = y + 56
-    hf = _im.font(F_LIGHT, 15)
+    hf = _im.font(F_REG, 15)
     for x, s, anc in ((M + 24, "序号", "lm"), (M + 76, "曲目名", "lm"),
                       (M + 420, "定数", "lm"), (M + 486, "ACC", "lm"),
                       (M + 620, "单曲战力", "lm"), (M + 760, "游玩时间", "lm")):
@@ -95,7 +95,7 @@ def draw_pool_table(d, y, pool, official):
     lv_f = _im.font(F_BOLD, 17)
     acc_f = _im.font(F_REG, 18)
     rat_f = _im.font(F_BOLD, 20)
-    tm_f = _im.font(F_LIGHT, 16)
+    tm_f = _im.font(F_REG, 16)
 
     items = sorted(pool, key=lambda p: -p.get("rating", 0))
     # 池里 play_time 最早的那局 —— FIFO 下就是下一个被顶掉的对象，用暖色标出来
@@ -140,7 +140,7 @@ def draw_pool_table(d, y, pool, official):
     if oldest:
         _im.text(d, (W - M - 24, y + h - 24),
                  "橙色时间 = 池内最旧，下一个被顶掉的就是它（低分非 SSS 时）",
-                 font=_im.font(F_LIGHT, 14), fill=C_DIM, anchor="ra")
+                 font=_im.font(F_REG, 14), fill=C_DIM, anchor="ra")
 
     return y + h
 
@@ -150,18 +150,18 @@ def draw_summary(d, y, pool, b15_sum, pred, official):
     _card(d, y, h)
     pool_sum = sum(p.get("rating", 0) for p in pool)
     avg = pool_sum / len(pool) if pool else 0
-    _im.text(d, (M + 24, y + 18), "池合计", font=_im.font(F_LIGHT, 17), fill=C_DIM)
+    _im.text(d, (M + 24, y + 18), "池合计", font=_im.font(F_REG, 17), fill=C_DIM)
     _im.text(d, (M + 24, y + 44), "%.2f" % pool_sum, font=_im.font(F_BOLD, 24), fill=C_ACCENT)
-    _im.text(d, (M + 220, y + 18), "池平均", font=_im.font(F_LIGHT, 17), fill=C_DIM)
+    _im.text(d, (M + 220, y + 18), "池平均", font=_im.font(F_REG, 17), fill=C_DIM)
     _im.text(d, (M + 220, y + 44), "%.2f" % avg, font=_im.font(F_BOLD, 24), fill=C_ACCENT)
-    _im.text(d, (M + 420, y + 18), "池内最低", font=_im.font(F_LIGHT, 17), fill=C_DIM)
+    _im.text(d, (M + 420, y + 18), "池内最低", font=_im.font(F_REG, 17), fill=C_DIM)
     lo = min((p.get("rating", 0) for p in pool), default=0)
     _im.text(d, (M + 420, y + 44), "%.2f" % lo, font=_im.font(F_BOLD, 24), fill=(255, 165, 110))
-    _im.text(d, (M + 620, y + 18), "距官方", font=_im.font(F_LIGHT, 17), fill=C_DIM)
+    _im.text(d, (M + 620, y + 18), "距官方", font=_im.font(F_REG, 17), fill=C_DIM)
     diff = int(pred) - official
     _im.text(d, (M + 620, y + 44), "%+d" % diff, font=_im.font(F_BOLD, 24),
              fill=C_ACCENT if diff == 0 else (255, 165, 110))
-    _im.text(d, (M + 760, y + 18), "预测 / 官方", font=_im.font(F_LIGHT, 17), fill=C_DIM)
+    _im.text(d, (M + 760, y + 18), "预测 / 官方", font=_im.font(F_REG, 17), fill=C_DIM)
     _im.text(d, (M + 760, y + 44), "%d / %d" % (int(pred), official),
              font=_im.font(F_BOLD, 24), fill=C_TEXT)
     return y + h

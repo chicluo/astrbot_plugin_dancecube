@@ -20,8 +20,8 @@ import sys
 from datetime import datetime
 
 # 绘图走自带的 raster（零依赖，见 core/raster.py 开头的说明）。
-# 它只实现本插件用到的那个子集，接口与常用图像库一致，所以下面代码不用改。
-from .raster import Image, ImageDraw, ImageFilter, ImageFont
+# 它只实现本插件用到的那个子集，接口对齐 PIL，所以下面代码不用改。
+from .raster import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -74,6 +74,8 @@ F_LIGHT = _pick_font(_FONT_CANDIDATES["light"])
 # 配色
 C_BG_TOP = (10, 14, 22)
 C_BG_BOT = (18, 25, 40)
+# 纯色底取原渐变两端的中间值：顶部太暗，看着压抑；底部又偏灰
+C_BG_MID = tuple((a + b) // 2 for a, b in zip(C_BG_TOP, C_BG_BOT))
 C_ACCENT = (79, 227, 193)
 C_ACCENT2 = (123, 140, 255)
 C_TEXT = (232, 237, 247)
@@ -109,7 +111,11 @@ def draw_footer(d, height, extra=""):
     lines = footer_lines(extra)
     top = height - 32 - 22 * (len(lines) - 1)
     for i, line in enumerate(lines):
-        text(d, (W // 2, top + i * 22), line, font(F_LIGHT, 16), fill=C_DIM, anchor="mm")
+        # 底部是小字：Light 字重在深色底上笔画只有零点几像素，再怎么调抗锯齿
+        # 也发虚。改用常规字重 + 17px，笔画本身就有一像素以上，比补 gamma、
+        # 比做 hinting 都管用（三者对比见 HANDOVER 17.13）。
+        text(d, (W // 2, top + i * 22), line, font(F_REG, 17),
+             fill=C_MUTED, anchor="mm")
 
 
 # 难度档位配色：初/中/高三色；show+ 与「秀专属谱」各一色
@@ -172,21 +178,14 @@ def fmt_int(n):
 
 # ---------------------------------------------------------------- 背景 / 头像
 def gradient_bg(w, h):
-    img = Image.new("RGB", (w, h), C_BG_TOP)
-    d = ImageDraw.Draw(img)
-    for y in range(h):
-        t = y / max(1, h - 1)
-        d.line([(0, y), (w, y)], fill=(
-            int(C_BG_TOP[0] + (C_BG_BOT[0] - C_BG_TOP[0]) * t),
-            int(C_BG_TOP[1] + (C_BG_BOT[1] - C_BG_TOP[1]) * t),
-            int(C_BG_TOP[2] + (C_BG_BOT[2] - C_BG_TOP[2]) * t)))
-    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse((-220, -260, 420, 380), fill=(79, 227, 193, 26))
-    gd.ellipse((w - 380, 120, w + 260, 760), fill=(123, 140, 255, 24))
-    gd.ellipse((w - 200, h - 420, w + 320, h + 120), fill=(79, 227, 193, 16))
-    glow = glow.filter(ImageFilter.GaussianBlur(120))
-    return Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+    """纯色背景。
+
+    这里原来是「垂直渐变 + 三个椭圆光斑 + 半径 120 的高斯模糊」：光栅化、
+    模糊、全图合成加起来 1.3 秒以上；而且模糊后要靠放大还原尺寸，放大是
+    最近邻，会留下几十像素见方的色块（放大倍数越大越明显）。既然目标只是
+    「别用白底」，纯色更干净也更快。底色沿用原渐变的顶部色。
+    """
+    return Image.new("RGB", (w, h), C_BG_MID).convert("RGBA")
 
 
 # 头像缓存：解一张 1280×1280 的 JPEG 要 5 秒，按内容哈希存下成品，下次只剩读 PNG
@@ -328,7 +327,8 @@ def draw_header(img, d, info):
         meta.append("战队 " + info["TeamName"])
     elif info.get("IsPrivate"):
         meta.append("战队 已隐藏")
-    text(d, (tx, 104), " · ".join(meta), font(F_LIGHT, 21), fill=C_MUTED)
+    # 和底栏同理：Light 在深色底上笔画不满一像素会发虚，常规字重更实
+    text(d, (tx, 104), " · ".join(meta), font(F_REG, 20), fill=C_MUTED)
 
     if info.get("LvRatio") is None:
         # 对方设了隐私时 GetInfo 里没有 LvRatio（只剩昵称/头像/ID）；
@@ -374,7 +374,7 @@ def draw_stats(d, y, stats):
     for i, (label, value) in enumerate(stats):
         x0 = M + i * (cw + 12)
         rounded(d, (x0, y, x0 + cw, y + sh), 14, (255, 255, 255, 14))
-        label_f, label_lines = _fit_text(d, label, F_LIGHT, 17, cw - 28, 12)
+        label_f, label_lines = _fit_text(d, label, F_REG, 17, cw - 28, 12)
         text(d, (x0 + 14, y + 12), label_lines[0], label_f, fill=C_DIM)
         value_f, value_lines = _fit_text(d, str(value), F_BOLD, 27, cw - 28, 15)
         vy = y + 36
@@ -387,12 +387,12 @@ def draw_stats(d, y, stats):
 def _fonts_for(row_h):
     if row_h >= 46:
         return (font(F_REG, 23), font(F_BOLD, 24), font(F_REG, 18),
-                font(F_BOLD, 17), font(F_LIGHT, 17), font(F_BOLD, 22))
+                font(F_BOLD, 17), font(F_REG, 17), font(F_BOLD, 22))
     if row_h >= 38:
         return (font(F_REG, 21), font(F_BOLD, 22), font(F_REG, 18),
-                font(F_BOLD, 16), font(F_LIGHT, 16), font(F_BOLD, 20))
+                font(F_BOLD, 16), font(F_REG, 16), font(F_BOLD, 20))
     return (font(F_REG, 19), font(F_BOLD, 19), font(F_REG, 16),
-            font(F_BOLD, 15), font(F_LIGHT, 15), font(F_BOLD, 18))
+            font(F_BOLD, 15), font(F_REG, 15), font(F_BOLD, 18))
 
 
 def draw_song_table(d, songs, top, row_h, y0):
@@ -463,8 +463,8 @@ def draw_section(d, y, title, sub, songs, row_h, top, note=""):
     text(d, (M + 22, y + 18), title, font=title_font)
     if note:
         tw = d.textlength(title, font=title_font)
-        text(d, (M + 22 + tw + 18, y + 31), note, font(F_LIGHT, 16), fill=C_DIM, anchor="lm")
-    text(d, (W - M - 22, y + 24), sub, font(F_LIGHT, 18), fill=C_DIM, anchor="ra")
+        text(d, (M + 22 + tw + 18, y + 31), note, font(F_REG, 16), fill=C_DIM, anchor="lm")
+    text(d, (W - M - 22, y + 24), sub, font(F_REG, 18), fill=C_DIM, anchor="ra")
     draw_song_table(d, songs, top, row_h, y + 66)
     return y + h
 
@@ -476,7 +476,7 @@ def draw_history(d, y, h, hist):
     hist_note = "折线图为每日峰值，仅供参考"
     hist_tw = d.textlength("战力变化", font=hist_title_font)
     text(d, (M + 22 + hist_tw + 18, y + 29), hist_note,
-         font(F_LIGHT, 16), fill=C_DIM, anchor="lm")
+         font(F_REG, 16), fill=C_DIM, anchor="lm")
     if not isinstance(hist, list):
         hist = []  # 接口异常时可能是 dict，防御一层
     if not hist:
@@ -496,7 +496,7 @@ def draw_history(d, y, h, hist):
 
     text(d, (W - M - 22, y + 22), "%s → %s · 当前 %d · %d 次变动" % (
         days[0][5:], days[-1][5:], vals[-1], len(hist)),
-        font(F_LIGHT, 17), fill=C_DIM, anchor="ra")
+        font(F_REG, 17), fill=C_DIM, anchor="ra")
 
     cx0, cy0 = M + 34, y + 62
     cw2, ch2 = W - 2 * M - 68, h - 104
@@ -534,8 +534,8 @@ def draw_history(d, y, h, hist):
     else:
         text(d, (x, yy - 14), peak_txt, font(F_BOLD, 16), fill=C_ACCENT2, anchor="mb")
 
-    text(d, (cx0, cy0 + ch2 + 10), days[0][5:], font(F_LIGHT, 15), fill=C_DIM, anchor="la")
-    text(d, (cx0 + cw2, cy0 + ch2 + 10), days[-1][5:], font(F_LIGHT, 15), fill=C_DIM, anchor="ra")
+    text(d, (cx0, cy0 + ch2 + 10), days[0][5:], font(F_REG, 15), fill=C_DIM, anchor="la")
+    text(d, (cx0 + cw2, cy0 + ch2 + 10), days[-1][5:], font(F_REG, 15), fill=C_DIM, anchor="ra")
     return y + h
 
 
@@ -545,7 +545,7 @@ def draw_acc_dist(d, y, h, played):
     rounded(d, (M, y, W - M, y + h), 20, (255, 255, 255, 16))
     text(d, (M + 22, y + 16), "ACC 分布", font(F_BOLD, 25))
     text(d, (W - M - 22, y + 22), "已游玩的 %d 个谱面" % len(played),
-         font(F_LIGHT, 17), fill=C_DIM, anchor="ra")
+         font(F_REG, 17), fill=C_DIM, anchor="ra")
 
     bins = [
         ("AP 100%", lambda a: a >= 99.995, C_ACCENT2),
