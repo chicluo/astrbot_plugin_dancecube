@@ -11,6 +11,7 @@
 排序按档位（初/中/高），不按定数——自制谱的定数是作者自填的，
 初级定数比高级高是正常现象。
 """
+import functools
 import glob
 import json
 import threading
@@ -26,19 +27,41 @@ from tinytag import TinyTag
 from . import NullLogger
 from . import net
 
-try:  # 简繁互搜：没装 zhconv 时退化为原文比较
-    from zhconv import convert as _zh_convert
+try:  # 简繁互搜：没装 opencc 时退化为原文比较
+    from opencc import OpenCC as _OpenCC
 except ImportError:  # pragma: no cover
-    _zh_convert = None
+    _OpenCC = None
 
 
-# 日文异体字：zhconv 只处理繁简，不管这些日式写法，搜「收容所」会漏掉「収容所」
+# OpenCC 的转换器不保证线程安全，按线程各建一个
+_CC_LOCAL = threading.local()
+
+
+def _to_simplified(text):
+    """繁体 → 简体。t2s 只转字形、不转台港地区用词，和原 zhconv 的 zh-hans 同一档。"""
+    if _OpenCC is None:
+        return text
+    cc = getattr(_CC_LOCAL, "cc", None)
+    if cc is None:
+        try:
+            cc = _CC_LOCAL.cc = _OpenCC("t2s")
+        except Exception:  # noqa: BLE001  转换表坏了就当没装，别每次重试
+            _CC_LOCAL.cc = False
+            return text
+    if not cc:  # pragma: no cover
+        return text
+    return cc.convert(text)
+
+
+# 日文新字体与异体字：t2s 只转标准繁体，不认这些写法，搜「收容所」会漏掉「収容所」
 _JA_VARIANTS = str.maketrans({
     "収": "收", "増": "增", "対": "对", "発": "发", "実": "实", "変": "变",
     "広": "广", "売": "卖", "読": "读", "気": "气", "県": "县", "戦": "战",
     "検": "检", "験": "验", "権": "权", "済": "济", "聴": "听", "仏": "佛",
     "伝": "传", "帰": "归", "闘": "斗", "駅": "驿", "駆": "驱", "雑": "杂",
     "霊": "灵", "騒": "骚", "鶏": "鸡", "齢": "龄", "歴": "历", "塩": "盐",
+    # t2s 不转、原来靠 zhconv 顺带转掉的几个
+    "氷": "冰", "窓": "窗", "廻": "回", "兎": "兔",
 })
 
 
@@ -51,12 +74,16 @@ _CYRILLIC_LATIN = str.maketrans({
 })
 
 
+@functools.lru_cache(maxsize=16384)
 def _norm_text(text):
-    """搜索归一化：简繁统一到简体，日文异体字归一，西里尔字母转拉丁形近字，并忽略大小写。"""
+    """搜索归一化：简繁统一到简体，日文异体字归一，西里尔字母转拉丁形近字，并忽略大小写。
+
+    纯函数，结果缓存——曲库检索每次都把整库名字过一遍，同一首会被反复归一化。
+    """
     s = (text or "").strip()
-    if _zh_convert is not None:
+    if _OpenCC is not None:
         try:
-            s = _zh_convert(s, "zh-hans")
+            s = _to_simplified(s)
         except Exception:  # noqa: BLE001
             pass
     s = s.translate(_JA_VARIANTS).translate(_CYRILLIC_LATIN)

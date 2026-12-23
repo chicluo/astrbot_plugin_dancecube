@@ -55,7 +55,7 @@
 3. 安装依赖：`pip install -r requirements.txt`
 4. 在面板里填好 `owner_qq`（`export_dir` 可留空），到群里发 `/舞立方登录`
 
-> **Python 需要 3.9 或更高**。代码用了 `asyncio.to_thread`（3.9 新增）。AstrBot 4.9.2 起自带的 Python 都满足，自建环境请留意。
+> **Python 需要 3.10 或更高**。代码里用了 `object | None` 联合类型注解（3.10 语法）；AstrBot 4.9.2 起也要求 3.10，简繁互搜用的 OpenCC 预编译包同样从 3.10 起。
 
 > ⚠️ **初次部署请用不常用的小号**：插件会调用官方接口拉曲库与成绩，存在被风控甚至封禁的风险；测试期间没遇到，但不代表不会发生。
 >
@@ -138,7 +138,7 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 > 说明：2026-11-17 之前以 MIT 发布的版本仍按当时的 MIT 授权，从本次变更（commit「docs: 许可证改为 PolyForm Noncommercial」）之后的版本起适用上述许可证。
 
-> 依赖许可：Pillow（MIT-CMU）、openpyxl（MIT）、tinytag（MIT），均为宽松许可，与本项目许可证不冲突，打包分发也不会引入传染性条款。（早期版本用的 mutagen 是 GPL-2.0-or-later，已替换。）
+> 依赖许可：Pillow（MIT-CMU）、openpyxl（MIT）、tinytag（MIT）、OpenCC（Apache-2.0），均为宽松许可，与本项目许可证不冲突，打包分发也不会引入传染性条款。（早期版本用的 mutagen 是 GPL-2.0-or-later，已替换；简繁互搜曾用 zhconv，因转换表源自 MediaWiki 的 GPLv2+，已换成 OpenCC。）
 
 ## 免责声明
 

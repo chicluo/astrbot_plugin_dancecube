@@ -1,5 +1,15 @@
 # 更新日志
 
+## 未发布
+
+### 调整
+
+- **简繁互搜换成 OpenCC**：原先用的 `zhconv` 代码本身是 MIT，但它打包的转换表取自 MediaWiki，那份数据是 **GPLv2+**，和本项目的 PolyForm Noncommercial 1.0.0 不兼容。现在换成 `opencc`（Apache-2.0）的 `t2s` 转换——只转字形、不碰台港地区用词，和原来的 `zh-hans` 同一档。
+  - 顺带把全部依赖的许可证核对了一遍：Pillow（MIT-CMU）、openpyxl（MIT）、tinytag（MIT）、OpenCC（Apache-2.0），可选 OCR 的 ddddocr（MIT）、rapidocr_onnxruntime（Apache-2.0），传递依赖也都是 MIT/BSD/Apache。README 里「均为宽松许可」那句原来漏写了 zhconv，现在名副其实。
+  - 日文新字体（氷 → 冰、窓 → 窗、廻 → 回、兎 → 兔）原来靠 zhconv 顺带转，OpenCC 不认，已补进本地异体字表，搜索行为不变。
+  - 归一化结果加了缓存，几千首曲名不再每次搜索都重算一遍。
+- **Python 门槛正式回到 3.10**：1.4.0 时为一处 `Optional[object]` 注解把门槛降到 3.9，现在改回 `object | None`，`typing.Optional` 的导入一并删掉。反正 AstrBot 4.9.2 的 `requires-python` 本来就是 `>=3.10`，这个 3.9 从来没真正用到过；OpenCC 的预编译包也只到 3.10 起。
+
 ## 1.5.1 — 2026-12-23
 ### 调整
 

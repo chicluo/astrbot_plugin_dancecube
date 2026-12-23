@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from core import net  # noqa: E402
 from core import phone_login  # noqa: E402
 from core.client import compute_rating, difficulty_name, grade_of  # noqa: E402
-from core.music import MusicLib  # noqa: E402
+from core.music import MusicLib, _norm_text  # noqa: E402
 from core.safe import safe_cell, safe_error  # noqa: E402
 
 
@@ -105,6 +105,24 @@ class TestSearch(unittest.TestCase):
         ]
         out = lib._search(records, "ab")
         self.assertEqual([r["musicId"] for r in out], [2, 1, 3])
+
+
+class TestNormalize(unittest.TestCase):
+    """搜索归一化：简繁、日文异体字、西里尔形近字都要能互搜。"""
+
+    def test_ja_variants(self):
+        # 氷/窓/廻/兎 原来靠 zhconv 顺带转，换 OpenCC 后由本地映射表兜住
+        # 只测单字映射，不拿真实曲名举例（自制谱曲名属个人数据，不进 Git）
+        for src, dst in (("氷", "冰"), ("窓", "窗"), ("廻", "回"),
+                         ("兎", "兔"), ("収", "收"), ("増", "增"),
+                         ("対", "对"), ("気", "气")):
+            self.assertEqual(_norm_text(src), _norm_text(dst), src)
+
+    def test_case_fold(self):
+        self.assertEqual(_norm_text("I Miss You"), "i miss you")
+
+    def test_cyrillic(self):
+        self.assertEqual(_norm_text("Наш Рассвет"), "haw paccbet")
 
 
 class TestPhoneMask(unittest.TestCase):

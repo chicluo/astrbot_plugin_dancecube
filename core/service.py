@@ -20,7 +20,6 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
 
 from . import NullLogger
 from . import catalog as dc_catalog
@@ -83,9 +82,7 @@ class RequestContext:
     # 框架原始 event，仅用于「被动回复」：QQ 官方通道对主动消息限制很严，
     # 群聊里主动推送会直接返回「无权限」，能拿到 event 就必须走它回复。
     # core 层只把它原样传给 notifier，不读任何属性，保持框架无关。
-    # 用 Optional 而不是 `object | None`：后者要 Python 3.10，
-    # 为了一行类型注解把整个插件的门槛抬到 3.10 不划算。
-    raw: Optional[object] = None
+    raw: object | None = None
 
 
 # ---------------------------------------------------------------- 小工具

@@ -1,5 +1,6 @@
-# Python 需要 3.9 或更高：代码用了 `asyncio.to_thread`（3.9 新增）。
-# 3.8 及以下会 ImportError / AttributeError。
+# Python 需要 3.10 或更高，三个理由都指同一个数：代码里用了 `object | None`
+# 这种 3.10 的联合类型注解；AstrBot 4.9.2 的 requires-python 本身就是 >=3.10；
+# OpenCC 的预编译包也从 3.10 起（3.9 只有源码包，得自己编 C++）。
 #
 # pillow 不设上限：AstrBot 自己是 `pillow>=11.2.1` 无上限，reportlab 又要求
 # `pillow>=13.0.0`。这里只要卡一个上限（比如曾经写的 `<13`），市场解析依赖
@@ -8,4 +9,6 @@
 pillow>=10.1
 openpyxl>=3.1,<4
 tinytag>=2.0,<3
-zhconv>=1.4,<2
+# 简繁互搜用 OpenCC（Apache-2.0）。原先用的 zhconv 转换表来自 MediaWiki，
+# 那份数据是 GPLv2+，与本项目的 PolyForm Noncommercial 不兼容，已换掉。
+opencc>=1.4,<2
