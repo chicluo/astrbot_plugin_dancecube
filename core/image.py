@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-舞立方战力分析图 —— 本地生成（Pillow 绘制，无需浏览器渲染）
+舞立方战力分析图 —— 本地生成（自带 raster 绘制，无需浏览器渲染）
 
 用法：
   python dc_image.py                  # B15
@@ -12,12 +12,16 @@
   python dc_image.py --mode both --out out/ratio.png
 """
 import argparse
+import glob
+import hashlib
 import io
 import os
 import sys
 from datetime import datetime
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+# 绘图走自带的 raster（零依赖，见 core/raster.py 开头的说明）。
+# 它只实现本插件用到的那个子集，接口对齐 PIL，所以下面代码不用改。
+from .raster import Image, ImageDraw, ImageFilter, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -185,12 +189,77 @@ def gradient_bg(w, h):
     return Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
 
 
+# 头像缓存：解一张 1280×1280 的 JPEG 要 5 秒，按内容哈希存下成品，下次只剩读 PNG
+_AVATAR_DIR = None
+_AVATAR_KEEP = 240
+_AVATAR_MEM = {}  # 预取时下载的字节，避免 load_avatar 再下一遍
+AVATAR_SIZE = 96
+
+
+def set_avatar_cache_dir(path):
+    global _AVATAR_DIR
+    _AVATAR_DIR = str(path) if path else None
+
+
+def _avatar_cache_path(raw, size):
+    if not _AVATAR_DIR:
+        return None
+    try:
+        key = hashlib.sha256(raw).hexdigest()[:16]
+    except Exception:  # noqa: BLE001
+        return None
+    return os.path.join(_AVATAR_DIR, "%s_%d.png" % (key, size))
+
+
+def _prune_avatars():
+    """只留最近用的一批，免得每个换过头像的用户都长期占盘。"""
+    try:
+        items = [(os.path.getmtime(p), p)
+                 for p in glob.glob(os.path.join(_AVATAR_DIR, "*.png"))]
+    except OSError:
+        return
+    if len(items) <= _AVATAR_KEEP:
+        return
+    items.sort()
+    for _, p in items[:len(items) - _AVATAR_KEEP]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def load_avatar(url, size):
     if not url:
         return None
     try:
-        data = net.download(url, max_bytes=5 << 20, timeout=15)
-        im = Image.open(io.BytesIO(data)).convert("RGBA")
+        data = _AVATAR_MEM.pop(url, None)
+        if data is None:
+            data = net.download(url, max_bytes=5 << 20, timeout=15)
+        cached = _avatar_cache_path(data, size)
+        if cached:
+            hit = Image.open(cached)
+            if hit is not None:
+                return hit
+        return _avatar_from_bytes(data, size, cached)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _avatar_from_bytes(data, size, cached=None):
+    try:
+        # 头像是要缩到几十像素的小图，原图动辄上千像素，没必要解全部 AC 系数
+        fast = False
+        try:
+            from .jpeg import is_jpeg, jpeg_size
+            if is_jpeg(data):
+                wh = jpeg_size(data)
+                fast = bool(wh) and max(wh) > size * 12
+        except Exception:  # noqa: BLE001
+            fast = False
+        im = Image.open(io.BytesIO(data), fast=fast)
+        if im is None:
+            return None
+        im = im.convert("RGBA")
         w, h = im.size
         s = min(w, h)
         im = im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
@@ -198,9 +267,34 @@ def load_avatar(url, size):
         mask = Image.new("L", (size * 3, size * 3), 0)
         ImageDraw.Draw(mask).ellipse((0, 0, size * 3, size * 3), fill=255)
         big.putalpha(mask)
-        return big.resize((size, size), Image.LANCZOS)
-    except Exception:
+        out = big.resize((size, size), Image.LANCZOS)
+        if cached:
+            try:
+                os.makedirs(_AVATAR_DIR, exist_ok=True)
+                out.save(cached, "PNG")
+                _prune_avatars()
+            except OSError:
+                pass
+        return out
+    except Exception:  # noqa: BLE001
         return None
+
+
+def prefetch_avatar(url, size=AVATAR_SIZE):
+    """下载头像并查缓存，返回 True 表示这次要现解（会慢几秒）。
+
+    只查不解——把下载结果留在内存里，真正的解码留给 load_avatar，
+    这样调用方可以先把「正在解码」的提示发出去，而不是解完才告知。
+    """
+    if not url or not _AVATAR_DIR:
+        return False
+    try:
+        data = net.download(url, max_bytes=5 << 20, timeout=15)
+        _AVATAR_MEM[url] = data
+        cached = _avatar_cache_path(data, size)
+        return not (cached and os.path.exists(cached))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def avatar_fallback(size, name):
@@ -214,7 +308,7 @@ def avatar_fallback(size, name):
 
 # ---------------------------------------------------------------- 通用区块
 def draw_header(img, d, info):
-    av_size = 96
+    av_size = AVATAR_SIZE
     av = load_avatar(info.get("HeadimgURL"), av_size) or avatar_fallback(
         av_size, info.get("UserName"))
     pos = (M, 44)

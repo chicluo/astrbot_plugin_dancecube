@@ -5,7 +5,7 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PIL import Image, ImageDraw  # noqa: E402
+from .raster import Image, ImageDraw  # noqa: E402
 
 from . import image as _im  # noqa: E402
 from .r12 import POOL_N, B15_N, b15_for_rating, b15_sum_of, predict_lv  # noqa: E402

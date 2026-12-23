@@ -1,12 +1,8 @@
-# Python 需要 3.10 或更高，三个理由都指同一个数：代码里用了 `object | None`
-# 这种 3.10 的联合类型注解；AstrBot 4.9.2 的 requires-python 本身就是 >=3.10；
-# OpenCC 的预编译包也从 3.10 起（3.9 只有源码包，得自己编 C++）。
+# Python 需要 3.10 或更高：代码里用了 `object | None` 这种 3.10 的联合类型注解，
+# AstrBot 4.9.2 的 requires-python 本身也是 >=3.10。
 #
-# pillow 不设上限：AstrBot 自己是 `pillow>=11.2.1` 无上限，reportlab 又要求
-# `pillow>=13.0.0`。这里只要卡一个上限（比如曾经写的 `<13`），市场解析依赖
-# 时就会和 AstrBot 的核心约束打架，判定成「装不出可用环境」直接拒收。
-# 跟随上游、只管下限。
-pillow>=10.1
+# 绘图不再依赖 Pillow：core/raster.py 自己实现了 PNG 编解码、TrueType 解析、
+# 字形光栅化与常用绘制原语，core/jpeg.py 自己解 baseline JPEG（头像用）。
 openpyxl>=3.1,<4
 tinytag>=2.0,<3
 # 简繁互搜用 OpenCC（Apache-2.0）。原先用的 zhconv 转换表来自 MediaWiki，

@@ -220,7 +220,12 @@ class DanceCube(star.Star):
             if isinstance(r, Text):
                 if pending is not None:
                     yield event.plain_result(pending)
-                pending = r.text
+                    pending = None
+                if r.flush:
+                    # 这类是「马上告诉你正在干活」，攒着就白提示了
+                    yield event.plain_result(r.text)
+                else:
+                    pending = r.text
             elif isinstance(r, Image):
                 if pending is not None:
                     yield event.chain_result(

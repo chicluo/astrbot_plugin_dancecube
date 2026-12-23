@@ -10,7 +10,7 @@
 
 风格与战力分析图一致，复用 dc_image 的配色和绘制工具。
 """
-from PIL import Image, ImageDraw
+from .raster import Image, ImageDraw
 
 from .image import (
     C_DIM,
@@ -136,7 +136,7 @@ def draw_grade_stats(d, y, played, missing="已隐藏"):
 
 
 def build_info(player, catalog_total=None):
-    """生成个人信息卡片（PIL.Image）。
+    """生成个人信息卡片（core.raster.Image）。
 
     player 可以是本账号的 Player，也可以是 /查看 用的他人适配器（OtherPlayer）。
     看不到的原因分两种：接口只认本人 → 「不可用」；对方设了隐私 → 「已隐藏」。

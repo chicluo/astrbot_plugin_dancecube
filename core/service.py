@@ -56,6 +56,9 @@ CATALOG_KEYS = {
 @dataclass
 class Text:
     text: str
+    # True = 别攒着等下发，立刻发出去。用于「正在干活，先跟你说一声」这类提示：
+    # 攒到下一张图才发的话，提示本身就没意义了。
+    flush: bool = False
 
 
 @dataclass
@@ -315,6 +318,9 @@ def file_send_hint(err):
 # 堆多了既撞官方接口限速，内存也吃不消；超出的排队等。
 EXPORT_CONCURRENCY = 2
 
+# 文件上传本身有延迟，说明再单发一条就会和文件错开时间，所以并进过程提示里
+XLSX_NOTE = "（手机QQ 内表格无筛选功能，请下载后用其他应用打开）"
+
 
 class DanceCubeService:
     """把命令逻辑从框架里拆出来，所有方法只依赖 RequestContext。"""
@@ -332,6 +338,8 @@ class DanceCubeService:
         harden_dir(self.tokens_dir)
         # 让 Player 的曲库缓存直接用同一份快照，避免两套缓存
         dc_client.set_music_library_path(self.data_dir / "music" / "music_library.json")
+        # 头像解码很贵（一张 1280×1280 的 JPEG 要 5 秒），缓存成品
+        dc_image.set_avatar_cache_dir(self.data_dir / "avatar")
         self._pending: dict[str, asyncio.Task] = {}
         self._last_call: dict[str, float] = {}
         # 导出限流：Semaphore 懒建（要在事件循环里），running 只用于提示排队
@@ -559,6 +567,21 @@ class DanceCubeService:
             return None, "连接舞立方失败（网络超时），请稍后再试。"
         return None, "舞立方接口返回异常（HTTP %s），请稍后再试。" % status
 
+    async def _avatar_heavy(self, player: Player) -> bool:
+        """头像需要现解就返回 True——调用方据此决定要不要先说一声。
+
+        登录场景下这句提示要跟「登录成功」合并说，不然用户会以为登录没成。
+        """
+        try:
+            info = player.info()
+            url = info.get("HeadimgURL") if isinstance(info, dict) else None
+        except Exception:  # noqa: BLE001
+            return False
+        if not url:
+            return False
+        return await asyncio.to_thread(dc_image.prefetch_avatar, url,
+                                       dc_image.AVATAR_SIZE)
+
     async def _render(self, player: Player, mode: str, uid: str,
                       newest: bool = False) -> Path:
         if mode == "info":
@@ -679,16 +702,24 @@ class DanceCubeService:
                     "账号绑定：发起者 %s · 角色 %s（%s）· 平台 %s",
                     uid, name, role_id, ctx.platform or "unknown",
                 )
+                heavy = await self._avatar_heavy(player)
+                if heavy:
+                    # 先单独说一声：要现解好一张头像才能出图，别让人干等
+                    await self._notify(ctx, [Text(
+                        "✅ 登录成功！已绑定角色：%s（ID %s）。\n"
+                        "头像首次解码中，正在生成个人信息图…" % (name, role_id))])
                 img_path = await self._render(player, "info", uid)
                 # 新绑定的号先把 R12 初始池建好，后面 /myrtr12 直接有数据
                 try:
                     await asyncio.to_thread(self._r12_update, player)
                 except Exception as e:  # noqa: BLE001
                     self.logger.warning("[dancecube] R12 初始池建立失败：%s", safe_error(e))
-                replies = [
-                    Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n这是你的个人信息：" % (name, role_id)),
-                    Image(str(img_path)),
-                ]
+                if heavy:
+                    replies = [Image(str(img_path))]
+                else:
+                    note = ("✅ 登录成功！已绑定角色：%s（ID %s）。\n"
+                            "这是你的个人信息：" % (name, role_id))
+                    replies = [Text(note), Image(str(img_path))]
             except Exception as e:  # noqa: BLE001
                 replies = [Text("✅ 登录成功，但个人信息生成失败：%s" % safe_error(e))]
             await self._notify(ctx, replies)
@@ -921,13 +952,19 @@ class DanceCubeService:
             self.logger.info(
                 "账号绑定：发起者 %s · 角色 %s（%s）· 平台 %s · 方式 手机号",
                 uid, name, role_id, ctx.platform or "unknown")
+            heavy = await self._avatar_heavy(player)
+            if heavy:
+                yield Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n"
+                           "头像首次解码中，正在生成个人信息图…" % (name, role_id),
+                           flush=True)
             img_path = await self._render(player, "info", uid)
             try:
                 await asyncio.to_thread(self._r12_update, player)
             except Exception as e:  # noqa: BLE001
                 self.logger.warning("[dancecube] R12 初始池建立失败：%s", safe_error(e))
-            yield Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n这是你的个人信息："
-                       % (name, role_id))
+            if not heavy:
+                yield Text("✅ 登录成功！已绑定角色：%s（ID %s）。\n这是你的个人信息："
+                           % (name, role_id))
             yield Image(str(img_path))
         except Exception as e:  # noqa: BLE001
             yield Text("✅ 登录成功，但个人信息生成失败：%s" % safe_error(e))
@@ -1025,6 +1062,8 @@ class DanceCubeService:
             if not info.get("UserID"):
                 yield Text("没有找到 ID 为 %s 的玩家。" % target)
                 return
+            if await self._avatar_heavy(other):
+                yield Text("头像首次解码中，请稍候…", flush=True)
             path = await self._render(other, "info", ctx.user_id)
             yield Image(str(path))
         except Exception as e:  # noqa: BLE001
@@ -1089,6 +1128,8 @@ class DanceCubeService:
                 await asyncio.to_thread(self._snapshot_ratio, player, "r12")
                 yield Image(str(out))
                 return
+            if await self._avatar_heavy(player):
+                yield Text("头像首次解码中，请稍候…", flush=True)
             path = await self._render(player, mode, ctx.user_id, newest=newest)
             if not target or is_self:
                 # 别人的号不写战力快照；末尾填自己 ID 的仍算自己的号
@@ -1537,7 +1578,7 @@ class DanceCubeService:
         if age_sec is not None and age_sec < self._catalog_ttl():
             yield Text("%s（%d 分钟前生成，直接复用）" % (label, int(age_sec // 60)))
         else:
-            yield Text("正在生成%s，请稍候…" % label)
+            yield Text("正在生成%s，请稍候…" % label, flush=True)
             rows = songs = None
             err = None
             async with self._catalog_lock:
@@ -1553,14 +1594,12 @@ class DanceCubeService:
                 yield Text("生成%s失败：%s" % (label, safe_error(err)))
                 return
             if rows is None:
-                yield Text("%s（刚有人生成好，直接复用）" % label)
+                yield Text("%s（刚有人生成好，直接复用）\n%s" % (label, XLSX_NOTE))
             else:
                 extra = "，%d 首曲目" % songs if songs else ""
-                yield Text("%s已生成：%d 行%s" % (label, rows, extra))
-
-        yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
-        shown = "%s_%s.xlsx" % (label, time.strftime("%Y%m%d"))
-        yield File(str(path), shown)
+                yield Text("%s已生成：%d 行%s\n%s" % (label, rows, extra, XLSX_NOTE))
+            shown = "%s_%s.xlsx" % (label, time.strftime("%Y%m%d"))
+            yield File(str(path), shown)
 
     # ------------------------------------------------------------ 导出成绩
     @staticmethod
@@ -1655,9 +1694,11 @@ class DanceCubeService:
                 yield Text("导出失败，没有找到 ID 为 %s 的玩家。" % target)
                 return
             player = other
-            yield Text("正在拉取玩家 %s 的%s并生成 xlsx，请稍候…" % (target, label))
+            yield Text("正在拉取玩家 %s 的%s并生成 xlsx，请稍候…\n%s"
+                       % (target, label, XLSX_NOTE), flush=True)
         else:
-            yield Text("正在拉取%s并生成 xlsx，请稍候…" % label)
+            yield Text("正在拉取%s并生成 xlsx，请稍候…\n%s" % (label, XLSX_NOTE),
+                       flush=True)
         out_dir = self._export_dir()
         try:
             if kind in MATCH_KINDS:
@@ -1674,14 +1715,12 @@ class DanceCubeService:
         self.logger.info("成绩导出：%s（角色 %s，%s）%d 条 -> %s", name, role_id, label, n, path)
         if target:
             # 别人的号：不往补充表里登记、也不写战力快照
-            yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
             yield File(str(path), Path(path).name)
             return
         if kind in MATCH_KINDS:
             # 顺手扫一遍这个号的成绩/最近游玩，把段位曲、下架曲补进补充表；
             # 后台线程跑，不阻塞本次导出（下次导出就能用上新补的曲名）。
             self._spawn_learn(player)
-            yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
             yield File(str(path), Path(path).name)
             return
         # 导出时全量成绩已在 player 里缓存，这里再取一次不发请求（Player.scores
@@ -1690,7 +1729,6 @@ class DanceCubeService:
         self._spawn_learn(player)
         # 采样要发同步 HTTPS，丢线程池，别堵事件循环
         await asyncio.to_thread(self._snapshot_ratio, player, "export")
-        yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
         yield File(str(path), Path(path).name, )
 
     # ------------------------------------------------------------ 收藏
@@ -1807,7 +1845,8 @@ class DanceCubeService:
         if not ids:
             yield Text("收藏列表是空的，先用 /收藏 增加 <曲目ID> 加几首。")
             return
-        yield Text("正在导出 %d 首收藏曲目的成绩，请稍候…" % len(ids))
+            yield Text("正在导出 %d 首收藏曲目的成绩，请稍候…\n%s"
+                       % (len(ids), XLSX_NOTE), flush=True)
         out_dir = self._export_dir()
         try:
             path, n, name, role_id = await asyncio.to_thread(
@@ -1818,7 +1857,6 @@ class DanceCubeService:
             return
         self.logger.info("收藏导出：%s（角色 %s）%d 条 -> %s",
                          name, role_id, n, path)
-        yield Text("手机QQ内浏览表格无筛选功能，请下载后使用其他应用打开。")
         yield File(str(path), Path(path).name)
 
     # ------------------------------------------------------------ 谱面推送
@@ -1963,10 +2001,12 @@ class DanceCubeService:
         with_user = (arg or "").strip() in ("全部", "all", "含自制谱")
         full = (arg or "").strip() in ("全量", "full", "含封面")
         if full and not with_user:
-            yield Text("正在全量刷新官谱（排行榜翻页，约 70 秒），请稍等…")
+            yield Text("正在全量刷新官谱（排行榜翻页，约 70 秒），请稍等…",
+                       flush=True)
         else:
             yield Text("正在刷新官谱并检查变更…" if not with_user
-                       else "正在刷新官谱与自制谱并检查变更（自制谱较慢，请稍等）…")
+                       else "正在刷新官谱与自制谱并检查变更（自制谱较慢，请稍等）…",
+                       flush=True)
         lib = self._music_lib()
         try:
             old = await asyncio.to_thread(self._snapshot, lib)
