@@ -188,7 +188,14 @@ def gradient_bg(w, h):
     return Image.new("RGB", (w, h), C_BG_MID).convert("RGBA")
 
 
-# 头像缓存：解一张 1280×1280 的 JPEG 要 5 秒，按内容哈希存下成品，下次只剩读 PNG
+# 头像缓存：解一张 1280×1280 的 JPEG 要 5 秒，存下成品，下次只剩读 PNG。
+#
+# **缓存键用 URL，不能用内容哈希**（2026-12-24 修）：微信头像 CDN
+# （`thirdwx.qlogo.cn`）对同一个路径每次请求返回的字节都不一样——实测连
+# 拉四次，长度在 78745/78747/78748 之间跳，sha256 全不同，但解出来的像素
+# 是同一张。按内容哈希做的键永远命不中，于是每次查询都被判成「首次解码」，
+# 提示语反复出现，缓存目录里还会为同一个人堆出好几个文件。
+# 头像换了 URL 通常跟着变，所以 URL 是更稳的键。
 _AVATAR_DIR = None
 _AVATAR_KEEP = 240
 _AVATAR_MEM = {}  # 预取时下载的字节，避免 load_avatar 再下一遍
@@ -200,14 +207,27 @@ def set_avatar_cache_dir(path):
     _AVATAR_DIR = str(path) if path else None
 
 
-def _avatar_cache_path(raw, size):
+def _avatar_cache_path(url, size):
     if not _AVATAR_DIR:
         return None
     try:
-        key = hashlib.sha256(raw).hexdigest()[:16]
+        key = hashlib.sha256(_avatar_url(url).encode("utf-8")).hexdigest()[:16]
     except Exception:  # noqa: BLE001
         return None
     return os.path.join(_AVATAR_DIR, "%s_%d.png" % (key, size))
+
+
+def _avatar_url(url):
+    """把头像地址的 http 升级成 https。
+
+    舞立方返回的 `HeadimgURL` 常是 `http://thirdwx.qlogo.cn/...`，而
+    `net.download` 只放行 https（挡降级和 file://、内网地址）。这个 CDN
+    对同一路径的 https 与 http 返回一模一样的图（实测 200 / 78748 字节），
+    所以这里直接升级 scheme，而不是放开明文下载。
+    """
+    if url and url.startswith("http://"):
+        return "https://" + url[len("http://"):]
+    return url
 
 
 def _prune_avatars():
@@ -230,15 +250,17 @@ def _prune_avatars():
 def load_avatar(url, size):
     if not url:
         return None
+    url = _avatar_url(url)
     try:
-        data = _AVATAR_MEM.pop(url, None)
-        if data is None:
-            data = net.download(url, max_bytes=5 << 20, timeout=15)
-        cached = _avatar_cache_path(data, size)
+        # 先按 URL 查缓存：命中就不用下载，这一步省掉整轮网络
+        cached = _avatar_cache_path(url, size)
         if cached:
             hit = Image.open(cached)
             if hit is not None:
                 return hit
+        data = _AVATAR_MEM.pop(url, None)
+        if data is None:
+            data = net.download(url, max_bytes=5 << 20, timeout=15)
         return _avatar_from_bytes(data, size, cached)
     except Exception:  # noqa: BLE001
         return None
@@ -288,10 +310,14 @@ def prefetch_avatar(url, size=AVATAR_SIZE):
     if not url or not _AVATAR_DIR:
         return False
     try:
+        # 缓存按 URL 存，先查；命中就直接说「不用现解」，连下载都省了
+        cached = _avatar_cache_path(url, size)
+        if cached and os.path.exists(cached):
+            return False
+        url = _avatar_url(url)
         data = net.download(url, max_bytes=5 << 20, timeout=15)
         _AVATAR_MEM[url] = data
-        cached = _avatar_cache_path(data, size)
-        return not (cached and os.path.exists(cached))
+        return True
     except Exception:  # noqa: BLE001
         return False
 
