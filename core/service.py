@@ -1846,8 +1846,11 @@ class DanceCubeService:
         if not ids:
             yield Text("收藏列表是空的，先用 /收藏 增加 <曲目ID> 加几首。")
             return
-            yield Text("正在导出 %d 首收藏曲目的成绩，请稍候…\n%s"
-                       % (len(ids), XLSX_NOTE), flush=True)
+        # 这句原来缩进在 `if not ids:` 块里、且写在 `return` 之后，
+        # 属于永远执行不到的死代码——收藏导出因此一直没有过程提示
+        # （1.3.0 引入，2026-12-29 发现）。
+        yield Text("正在导出 %d 首收藏曲目的成绩，请稍候…\n%s"
+                   % (len(ids), XLSX_NOTE), flush=True)
         out_dir = self._export_dir()
         try:
             path, n, name, role_id = await asyncio.to_thread(

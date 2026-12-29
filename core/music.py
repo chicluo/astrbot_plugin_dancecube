@@ -1356,7 +1356,6 @@ class MusicLib:
             self._extra = extra
             self._save_extra()
         return removed
-        return records
 
     def load_official(self):
         """有缓存就直接用，不管多旧——过期数据交给定时任务刷新。
