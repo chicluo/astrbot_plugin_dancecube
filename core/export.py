@@ -7,12 +7,18 @@ import os
 import re
 from datetime import datetime
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+# openpyxl 是可选依赖：缺了就只在导出时报错，插件本体照常加载。
+try:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+except ImportError:  # pragma: no cover
+    Workbook = None
+    Alignment = Font = PatternFill = None
+    get_column_letter = None
 
 from .client import _time_key
-from .catalog import auto_widths
+from .catalog import NO_OPENPYXL, auto_widths
 from .safe import safe_cell
 
 DEFAULT_EXPORT_DIR = ""
@@ -22,11 +28,11 @@ HEADERS = [
     "分数", "Miss", "Combo", "战力", "评级", "游玩时间", "来源", "排名",
 ]
 
-HEADER_FILL = PatternFill("solid", fgColor="1F3B4D")
-HEADER_FONT = Font(color="FFFFFF", bold=True)
-CENTER = Alignment(horizontal="center", vertical="center")
-LEFT = Alignment(horizontal="left", vertical="center")
-RIGHT = Alignment(horizontal="right", vertical="center")
+HEADER_FILL = PatternFill("solid", fgColor="1F3B4D") if Workbook else None
+HEADER_FONT = Font(color="FFFFFF", bold=True) if Workbook else None
+CENTER = Alignment(horizontal="center", vertical="center") if Workbook else None
+LEFT = Alignment(horizontal="left", vertical="center") if Workbook else None
+RIGHT = Alignment(horizontal="right", vertical="center") if Workbook else None
 
 
 def safe_filename(name):
@@ -108,6 +114,8 @@ def export_scores(player, out_dir=DEFAULT_EXPORT_DIR, kind="all", only_ids=None)
 
     rows = _sort_scores(scores)
 
+    if Workbook is None:
+        raise RuntimeError(NO_OPENPYXL)
     wb = Workbook()
     ws = wb.active
     ws.title = label
@@ -288,6 +296,8 @@ def export_matches(player, out_dir=DEFAULT_EXPORT_DIR, kind="ladder", season=Non
         except Exception:  # noqa: BLE001
             rival_names = {}
 
+    if Workbook is None:
+        raise RuntimeError(NO_OPENPYXL)
     wb = Workbook()
     ws = wb.active
     ws.title = label

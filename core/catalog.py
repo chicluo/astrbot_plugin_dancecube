@@ -10,18 +10,28 @@
 """
 import os
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+# openpyxl 是可选依赖：市场沙箱等环境可能没装插件依赖，硬 import 会让整个
+# 插件加载失败。缺了就只在调用导出时报错，其余功能照常。
+try:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+except ImportError:  # pragma: no cover
+    Workbook = None
+    Alignment = Font = PatternFill = None
+    get_column_letter = None
 
 from .music import level_label
 from .safe import safe_cell
 
-HEADER_FILL = PatternFill("solid", fgColor="1F3B4D")
-HEADER_FONT = Font(color="FFFFFF", bold=True)
-CENTER = Alignment(horizontal="center", vertical="center")
-LEFT = Alignment(horizontal="left", vertical="center")
-RIGHT = Alignment(horizontal="right", vertical="center")
+NO_OPENPYXL = ("导出表格需要 openpyxl 组件，当前环境没有装。"
+               "请让管理员执行：pip install openpyxl")
+
+HEADER_FILL = PatternFill("solid", fgColor="1F3B4D") if Workbook else None
+HEADER_FONT = Font(color="FFFFFF", bold=True) if Workbook else None
+CENTER = Alignment(horizontal="center", vertical="center") if Workbook else None
+LEFT = Alignment(horizontal="left", vertical="center") if Workbook else None
+RIGHT = Alignment(horizontal="right", vertical="center") if Workbook else None
 
 OFFICIAL_HEADERS = ["音乐ID", "曲名", "曲风", "时长", "难度", "定数", "物量"]
 
@@ -170,6 +180,8 @@ def build_official(lib, path):
             ])
     rows.sort(key=lambda x: (-x[7], x[8], x[9]))
 
+    if Workbook is None:
+        raise RuntimeError(NO_OPENPYXL)
     wb = Workbook()
     ws = wb.active
     ws.title = "官谱全表"
@@ -185,6 +197,8 @@ def build_user(lib, path):
     items = lib._attach_duration(list(lib.load_user()))
     # 点赞倒序；同赞按音乐 ID 升序，保证每次生成顺序稳定
     items.sort(key=lambda r: (-int(r.get("like") or 0), int(r.get("musicId") or 0)))
+    if Workbook is None:
+        raise RuntimeError(NO_OPENPYXL)
     wb = Workbook()
     ws = wb.active
     ws.title = "自制谱商店"

@@ -22,7 +22,11 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from tinytag import TinyTag
+# tinytag 是可选依赖：缺了只是探测不出时长/码率，不该让整个插件加载失败。
+try:
+    from tinytag import TinyTag
+except ImportError:  # pragma: no cover
+    TinyTag = None
 
 from . import NullLogger
 from . import net
@@ -353,6 +357,8 @@ def _probe_audio(url):
     try:
         net.download_file(url, path, max_bytes=64 << 20, timeout=60)
         size = os.path.getsize(path)
+        if TinyTag is None:
+            return None, "没装 tinytag，探测不了音频时长（pip install tinytag）"
         tag = TinyTag.get(path)
         if tag is None or not tag.duration:
             return None, "音频解析不出时长（直链失效或格式不支持）"
