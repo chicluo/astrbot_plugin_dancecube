@@ -772,7 +772,35 @@ class DanceCubeService:
     @staticmethod
     def _phone_hint():
         """短信已发出去的提示。不写号码——群里也照发，少泄露一点是一点。"""
-        return "短信已发送，5 分钟内发「/短信验证码 <收到的码>」完成登录。"
+        return ("短信已发送，5 分钟内直接回复那条码即可"
+                "（群里 @ 我或带 /，私聊可省）；"
+                "也可以发「/短信验证码 <收到的码>」。")
+
+    def code_stage(self, ctx: RequestContext, text) -> str:
+        """这条消息是不是「直接回复的验证码」；返回 "graph" / "sms" / ""。"""
+        if not self.allowed(ctx):
+            return ""
+        return dc_phone.quick_code_stage(self._phone_state(ctx.user_id), text)
+
+    async def quick_code(self, ctx: RequestContext, text, stage: str = ""):
+        """直接回复验证码：按当前进度当作图形码或短信码处理。
+
+        指令入口（``/图形验证码``、``/短信验证码``）照旧保留——流程中断后还能
+        凭指令续上；这里只是省掉「记指令名」这一步。
+        """
+        if not self.allowed(ctx):
+            return
+        stage = stage or dc_phone.quick_code_stage(
+            self._phone_state(ctx.user_id), text)
+        code = dc_phone.strip_code_prefix(text)
+        if not stage or not code:
+            return
+        if stage == "sms":
+            async for reply in self.sms_code(ctx, code):
+                yield reply
+            return
+        async for reply in self.graph_code(ctx, code):
+            yield reply
 
     async def phone_login(self, ctx: RequestContext, arg: str = ""):
         """`/手机号登录 [手机号]`：没带号码就复用上次登录用的那个。
@@ -862,7 +890,8 @@ class DanceCubeService:
         else:
             tip = ""
         yield Text("请输入图片里的图形验证码%s\n"
-                   "发「/图形验证码 <码>」；5 分钟内有效。" % tip)
+                   "直接回复这几位字符即可（群里 @ 我或带 /，私聊可省）；"
+                   "也可以发「/图形验证码 <码>」；5 分钟内有效。" % tip)
         yield Image(str(path))
 
     async def graph_code(self, ctx: RequestContext, arg: str = ""):

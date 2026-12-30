@@ -46,6 +46,42 @@ def scrub(text):
     return _PHONE_RE.sub("[号码]", str(text or ""))
 
 
+# 直接回复验证码：图形码是十六进制串，短信码是纯数字。两个共用一个回复入口，
+# 靠登录状态判断当前等的是哪一种。
+_QUICK_GRAPH_RE = re.compile(r"[0-9a-fA-F]{4,8}")
+_QUICK_SMS_RE = re.compile(r"\d{4,8}")
+
+
+def strip_code_prefix(text):
+    """去掉直接回复时可能带上的命令斜杠与首尾空白。"""
+    text = str(text or "").strip()
+    if text[:1] in ("/", "／"):
+        text = text[1:].lstrip()
+    return text
+
+
+def quick_code_stage(state, text):
+    """登录等待中，这条消息能不能当验证码直接吃下。
+
+    返回 ``"graph"`` / ``"sms"`` / ``""``（不认领）。``/图形验证码``、
+    ``/短信验证码`` 两条指令保留着，这里只是多给一个省掉指令名的入口，
+    所以认领范围刻意收窄：
+
+    - 整条消息必须就是验证码本身，带空格或夹别的字一律不认，
+      免得把 ``/mydc`` 这类指令吃掉；
+    - 图形码只认十六进制串，短信码只认纯数字；
+    - 已发短信（``sms_deadline`` 有值）时只认短信码，没发过才认图形码。
+    """
+    if not state:
+        return ""
+    code = strip_code_prefix(text)
+    if not code or any(ch.isspace() for ch in code):
+        return ""
+    if state.get("sms_deadline"):
+        return "sms" if _QUICK_SMS_RE.fullmatch(code) else ""
+    return "graph" if _QUICK_GRAPH_RE.fullmatch(code) else ""
+
+
 def _http(url, data=None, timeout=25):
     headers = {"User-Agent": UA}
     body = None

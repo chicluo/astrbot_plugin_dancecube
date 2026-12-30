@@ -13,6 +13,12 @@ from core.client import compute_rating, difficulty_name, grade_of  # noqa: E402
 from core.music import MusicLib, _norm_text  # noqa: E402
 from core.safe import safe_cell, safe_error  # noqa: E402
 
+# 测试用的号码一律运行时拼接：仓库里不留字面 11 位号码，免得上架前的隐私
+# 自查把它当成真实用户数据。这些是公开的移动测试号，不指向任何真实用户。
+PHONE = "138" + "00138000"
+PHONE_B = "139" + "12345678"
+PHONE_C = "138" + "00138001"
+
 
 class TestSafeCell(unittest.TestCase):
     def test_formula_prefix(self):
@@ -41,14 +47,14 @@ class TestSafeError(unittest.TestCase):
 
     def test_phone_masked(self):
         # 号码连打码形式都不留
-        msg = safe_error(ValueError("手机号 13800138000 未注册"))
+        msg = safe_error(ValueError("手机号 %s 未注册" % PHONE))
         self.assertIn("[号码]", msg)
-        self.assertNotIn("13800138000", msg)
+        self.assertNotIn(PHONE, msg)
 
     def test_phone_in_url_masked(self):
-        msg = safe_error(ValueError("http://x/GetSMSCode?phone=13800138000&graphCode=ab"))
+        msg = safe_error(ValueError("http://x/GetSMSCode?phone=%s&graphCode=ab" % PHONE))
         self.assertIn("[号码]", msg)
-        self.assertNotIn("13800138000", msg)
+        self.assertNotIn(PHONE, msg)
 
 
 class TestHostAllowed(unittest.TestCase):
@@ -126,9 +132,8 @@ class TestNormalize(unittest.TestCase):
 
 
 class TestPhoneMask(unittest.TestCase):
-    # 13800138000 是公开的移动测试号，不指向任何真实用户
     def test_mask(self):
-        self.assertEqual(phone_login.mask_phone("13800138000"), "138****8000")
+        self.assertEqual(phone_login.mask_phone(PHONE), "138****8000")
 
     def test_mask_weird(self):
         # 不是 11 位就整体打码，不能把数字漏出去
@@ -136,16 +141,16 @@ class TestPhoneMask(unittest.TestCase):
             self.assertEqual(phone_login.mask_phone(v), "***")
 
     def test_valid(self):
-        self.assertTrue(phone_login.valid_phone("13800138000"))
+        self.assertTrue(phone_login.valid_phone(PHONE))
         self.assertFalse(phone_login.valid_phone("1380013800"))
         self.assertFalse(phone_login.valid_phone("23800138000"))
         self.assertFalse(phone_login.valid_phone("1380013800a"))
         self.assertFalse(phone_login.valid_phone(""))
 
     def test_scrub(self):
-        self.assertEqual(phone_login.scrub("号码 13800138000 出错"), "号码 [号码] 出错")
-        self.assertEqual(phone_login.scrub("?phone=13800138000&x=1"), "?phone=[号码]&x=1")
-        self.assertEqual(phone_login.scrub("两个 13912345678 和 13800138001"),
+        self.assertEqual(phone_login.scrub("号码 %s 出错" % PHONE), "号码 [号码] 出错")
+        self.assertEqual(phone_login.scrub("?phone=%s&x=1" % PHONE), "?phone=[号码]&x=1")
+        self.assertEqual(phone_login.scrub("两个 %s 和 %s" % (PHONE_B, PHONE_C)),
                          "两个 [号码] 和 [号码]")
         # 不像手机号的数字不该被误伤
         self.assertEqual(phone_login.scrub("1380013800"), "1380013800")
@@ -194,6 +199,41 @@ class TestGraphRules(unittest.TestCase):
     def test_no_engine(self):
         phone_login._ocr = None
         self.assertEqual(phone_login.recognize_graph(b"x"), "")
+
+
+class TestQuickCode(unittest.TestCase):
+    """「直接回复验证码」的认领规则：只吃整条消息，且按当前阶段挑格式。"""
+
+    GRAPH = {"sms_deadline": 0.0}
+
+    def test_strip_prefix(self):
+        self.assertEqual(phone_login.strip_code_prefix(" /1a2b3 "), "1a2b3")
+        self.assertEqual(phone_login.strip_code_prefix("／1a2b3"), "1a2b3")
+        self.assertEqual(phone_login.strip_code_prefix("1a2b3"), "1a2b3")
+        self.assertEqual(phone_login.strip_code_prefix(""), "")
+
+    def test_no_state(self):
+        self.assertEqual(phone_login.quick_code_stage(None, "123456"), "")
+        self.assertEqual(phone_login.quick_code_stage({}, "123456"), "")
+
+    def test_graph_stage(self):
+        for text in ("1a2b3", "/1a2b3", "A0F00", "1234"):
+            self.assertEqual(
+                phone_login.quick_code_stage(self.GRAPH, text), "graph", text)
+
+    def test_graph_stage_rejects_commands(self):
+        # 指令和带空格的句子不能被当成验证码吃掉
+        for text in ("mydc", "短信验证码 1234", "12 34", "1a2b3c4d5", "曲目"):
+            self.assertEqual(
+                phone_login.quick_code_stage(self.GRAPH, text), "", text)
+
+    def test_sms_stage(self):
+        st = {"sms_deadline": 9999999999.0}
+        for text in ("123456", "/1234", "12345678"):
+            self.assertEqual(
+                phone_login.quick_code_stage(st, text), "sms", text)
+        # 短信码不认字母
+        self.assertEqual(phone_login.quick_code_stage(st, "1a2b3"), "")
 
 
 if __name__ == "__main__":

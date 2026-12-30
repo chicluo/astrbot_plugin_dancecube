@@ -5,6 +5,8 @@
   /手机号登录  —— 手机号 + 图形验证码 + 短信验证码登录；不带号码时复用上次用过的
   /图形验证码  —— 手动补输入图形验证码（OCR 自动识别失败时用）
   /短信验证码  —— 输入收到的短信码，5 分钟内有效
+                  两条都有「直接回复」的捷径：等码时回 /<码>（私聊可省斜杠），
+                  插件按当前进度判断是图形码还是短信码；两条指令本体重在保底
   /mydc        —— 个人信息图（积分 / 全连率 / 全国排名 / 金币 / 游玩次数 / 天梯）
   /查看        —— 查看他人信息（/查看 <对方ID>），复用 /mydc 的卡片模板；
                   /查看 开|关|状态 管理当前群/私聊的开关（默认关，群聊仅主控可开）
@@ -293,6 +295,30 @@ class DanceCube(star.Star):
         async for r in self._emit(
             event, self.service.sms_code(self._ctx(event), arg)):
             yield r
+
+    # 等验证码时直接回复验证码。单开一个高优先级 handler，而不是塞进上面两条
+    # 指令里：验证码本身不带指令名，只能靠「该用户确有等待中的登录 + 格式吻合」
+    # 认领，其余消息原样放行。priority=101：先于常见的 100 优先级拦截器执行，
+    # 避免纯数字验证码被当成未知指令拦掉；没有这类拦截器的部署不受影响。
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=101)
+    async def dc_code_reply(self, event: AstrMessageEvent):
+        ctx = self._ctx(event)
+        if ctx.is_group:
+            # 群聊只认「真的把机器人叫醒」的消息：@、引用、或 / 前缀。
+            # is_at_or_wake_command 只在这几种情况下为真；全量消息模式下裸消息
+            # 只会被这个 ALL filter 匹配到（is_wake=True 但该标志为假），必须放行，
+            # 免得把群里的数字吃掉。
+            if not getattr(event, "is_at_or_wake_command", False):
+                return
+        text = event.get_message_str() or ""
+        if not self.service.code_stage(ctx, text):
+            return
+        async for r in self._emit(event, self.service.quick_code(ctx, text)):
+            yield r
+        # 不能提前 stop_event：AstrBot 的调度器在每次 yield 之后都会检查
+        # is_stopped()，提前置位会让后面所有回复（登录成功的提示图、图片）
+        # 直接被丢掉。等本 handler 的回复全部走完再停，挡住后续 handler。
+        event.stop_event()
 
     @filter.command("mydc", alias={"个人信息"})
     async def mydc(self, event: AstrMessageEvent):
