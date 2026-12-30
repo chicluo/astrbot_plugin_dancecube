@@ -28,6 +28,7 @@
 权限：好友私聊可用（仅 aiocqhttp）；群聊需群标识在 allowed_groups 配置里，
       aiocqhttp 填真实群号，qq_official 填 group_openid。
 """
+import logging
 from pathlib import Path
 
 import astrbot.api.message_components as Comp
@@ -52,6 +53,12 @@ PLUGIN_NAME = "astrbot_plugin_dancecube"
 class DanceCube(star.Star):
     def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
         super().__init__(context, config)
+        # AstrBot 4.28 起才给插件注入专用 logger（`Star.logger`）。更老的版本
+        # （市场沙箱会拿 4.26.x 之类的最低版本试加载）没有这个属性，直接用它
+        # 会 AttributeError，整个插件被判 import 失败。退到全局 logger 即可，
+        # 日志少一层按插件过滤，但功能不受影响。
+        if not getattr(self, "logger", None):
+            self.logger = logging.getLogger("astrbot")
         base = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         self.service = DanceCubeService(
             config=config,
