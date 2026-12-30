@@ -12,7 +12,7 @@ try:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
-except ImportError:  # pragma: no cover
+except Exception:  # pragma: no cover - optional dependency may be half-installed
     Workbook = None
     Alignment = Font = PatternFill = None
     get_column_letter = None

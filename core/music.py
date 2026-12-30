@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 # tinytag 是可选依赖：缺了只是探测不出时长/码率，不该让整个插件加载失败。
 try:
     from tinytag import TinyTag
-except ImportError:  # pragma: no cover
+except Exception:  # pragma: no cover - optional dependency may be half-installed
     TinyTag = None
 
 from . import NullLogger
@@ -33,7 +33,7 @@ from . import net
 
 try:  # 简繁互搜：没装 opencc 时退化为原文比较
     from opencc import OpenCC as _OpenCC
-except ImportError:  # pragma: no cover
+except Exception:  # pragma: no cover - optional dependency may be half-installed
     _OpenCC = None
 
 
