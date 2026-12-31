@@ -8,7 +8,7 @@
 
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-1f6feb)](https://polyformproject.org/licenses/noncommercial/1.0.0)
 [![Version](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fchicluo%2Fastrbot_plugin_dancecube%2Fmain%2Fmetadata.yaml&query=%24.version&label=version&color=2ea043&cacheSeconds=300)](https://github.com/chicluo/astrbot_plugin_dancecube)
-[![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.9.2-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
+[![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.30.0-6f42c1)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/QQ-aiocqhttp%20%7C%20qq__official-4f9cf9)]()
 [![AstrBot Market](https://img.shields.io/badge/AstrBot-%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA-6f42c1)](https://cloud.astrbot.app/plugin/chicluo/astrbot_plugin_dancecube)
 [![powered by dsh](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
@@ -30,7 +30,7 @@
 
 > 上面两条都有捷径：等验证码时**直接回复那条码**就行，插件按当前进度自动判断是图形码还是短信码。群里要先叫醒机器人——`@机器人` 或带 `/`（如 `/1a2b3`）都行；私聊直接发（`1a2b3`）即可。开了全量消息的群，不 @ 也能收到消息，但裸数字不算唤醒，得带 `/`。两条指令本身保留，流程中断时用它续上。
 
-> **不需要修改 AstrBot 框架**：验证码直回复只用插件公开 API（`event_message_type` 过滤 + `is_at_or_wake_command` 唤醒标记），AstrBot **4.9.2 及以上**原生支持；市场安装版和本地版行为一致。
+> **不需要修改 AstrBot 框架**：验证码直回复只用插件公开 API（`event_message_type` 过滤 + `is_at_or_wake_command` 唤醒标记），AstrBot **4.30.0 及以上**原生支持；市场安装版和本地版行为一致。
 | `/mydc` | 个人信息图（积分 / 全连率 / 排名 / 金币 / 天梯） |
 | `/查看 <对方ID>` | 查看他人信息图（复用 `/mydc` 模板）；看不到的字段显示「已隐藏」；查自己的 ID 等同 `/mydc`。查询他人按会话开关，默认关闭：`/查看 开`（群聊仅主控可开，私聊自己可开）/ `/查看 关` / `/查看 状态` |
 | `/myrt` | B15 + R15 战力分析图；追加 `<对方ID>` 时 R15 换成 **N15 最新记录**（取全量成绩的 `RecordTime` 倒序前 15 条，每条谱面一条）。填自己的 ID 也出 N15，其余字段照「查自己」给 |
@@ -54,12 +54,12 @@
 > `rapidocr_onnxruntime`）就完全自动，一个都没装也能用——识别不出来时
 > 插件会把验证码图片发出来，发 `/图形验证码 <码>` 手动输入即可。
 
-1. 安装 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（建议 ≥ 4.9.2）；也可以直接从 AstrBot 插件市场搜索「舞小鲸」安装
+1. 安装 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（要求 ≥ 4.30.0）；也可以直接从 AstrBot 插件市场搜索「舞小鲸」安装
 2. 把本目录放进 `data/plugins/`
 3. 安装依赖：`pip install -r requirements.txt`
 4. 在面板里填好 `owner_qq`（`export_dir` 可留空），到群里发 `/舞立方登录`
 
-> **Python 需要 3.10 或更高**。代码里用了 `object | None` 联合类型注解（3.10 语法）；AstrBot 4.9.2 起也要求 3.10，简繁互搜用的 OpenCC 预编译包同样从 3.10 起。
+> **Python 需要 3.10 或更高**。代码里用了 `object | None` 联合类型注解（3.10 语法）；AstrBot 4.30.0 起也要求 3.10，简繁互搜用的 OpenCC 预编译包同样从 3.10 起。
 
 > ⚠️ **初次部署请用不常用的小号**：插件会调用官方接口拉曲库与成绩，存在被风控甚至封禁的风险；测试期间没遇到，但不代表不会发生。
 >
@@ -81,6 +81,8 @@
 ## 换到别的 bot 框架
 
 业务逻辑全在 `core/service.py`，**不依赖 AstrBot**（`core/` 里 `import astrbot` 为 0）。
+`main.py` 这一层作为 AstrBot 入口，也只 import [`astrbot.api`](https://docs.astrbot.app) 下的公开接口
+（不碰 `astrbot.core.*` 内部模块），因此框架小版本升级不会因为内部路径变化而崩。
 接入其他框架只需要写一层翻译：
 
 1. 构造 `DanceCubeService(config, data_dir, bundled_data_dir, notifier, logger)`；
@@ -127,11 +129,11 @@ Koishi / Yunzai 这类非 Python 框架，建议把 core 包一层 FastAPI 当 H
 
 只算插件功能本身（按工具调用路径归属轮次，且只计自费线路，截至 2026-12-30）：
 
-- 9,617 次请求
-- Token 合计约 **32.89 亿**（自费 20.42 亿 ／ 免费线路 12.48 亿）
-- 约 **¥56.00**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
+- 9,730 次请求
+- Token 合计约 **33.00 亿**（自费 20.42 亿 ／ 免费线路 12.58 亿）
+- 约 **¥56.47**（DeepSeek 峰谷价估算，不含部署运维与闲聊）
 - 口径：先用 `tool/call` 里出现的项目路径判断每一轮属于哪个项目（按「会话 + 轮次」定位，避免不同会话的同号轮次互相覆盖），再按 `model/selection` 挑出自费线路计费；modelscope、trae 等免费线路的 token 不折算成钱
-- 其中浮动价线路（`a6api-deepseek-flash`，121 次 / 4,088 万 token）已按渠道后台的实际扣费账单结算，计 **¥0.85**；这类线路的官方单价会变，不按固定倍率估算
+- 其中浮动价线路（`a6api-deepseek-flash`，203 次调用）已按渠道后台的实际扣费账单结算，计 **¥1.32**；这类线路的官方单价会变，不按固定倍率估算
 
 ## 许可证
 

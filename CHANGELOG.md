@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.7.7 — 2027-01-01
+### 调整
+
+- **最低 AstrBot 版本提升到 4.30.0**：此前声明 `>=4.9.2`，但市场按该下限探测运行时的加载检查不通过。已实测 4.30.0 / 4.30.5 均可正常导入、实例化与启动，故把下限对齐到实际可运行的版本。
+- **代码按下限版本收敛，去掉多余兼容层**：`Star.logger` 在 4.28 起由基类注入、下限已是 4.30.0，因此删除 `if not getattr(self, "logger", None)` 的旧版回退分支与随之无用的 `logging` 导入。
+- **插件只依赖 AstrBot 公开 API**：`main.py` 原先从 `astrbot.core.platform.message_type` 和 `astrbot.core.utils.astrbot_path` 取 `MessageType` 与 `get_astrbot_plugin_data_path`，这两条都是框架内部模块路径；现改为从 `astrbot.api.platform`、`astrbot.api.util` 导入。`core/` 保持零框架依赖不变。
+- **不再读取平台适配器私有属性**：主动推送前判断「群会话 scene 是否就绪」原先靠读 qq_official 适配器的 `_session_scene`，该属性随时可能随框架内部重构改名。现在补写仍调用公开的 `remember_session_scene()`，并自行记录已补写的会话（`self._scene_ready`）作为核对依据。
+
 ## 1.7.6 — 2026-12-31
 ### 修复
 

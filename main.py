@@ -28,14 +28,13 @@
 权限：好友私聊可用（仅 aiocqhttp）；群聊需群标识在 allowed_groups 配置里，
       aiocqhttp 填真实群号，qq_official 填 group_openid。
 """
-import logging
 from pathlib import Path
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.core.platform.message_type import MessageType
-from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+from astrbot.api.platform import MessageType
+from astrbot.api.util import get_astrbot_plugin_data_path
 
 from .core.service import (
     DanceCubeService,
@@ -53,13 +52,11 @@ PLUGIN_NAME = "astrbot_plugin_dancecube"
 class DanceCube(star.Star):
     def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
         super().__init__(context, config)
-        # AstrBot 4.28 起才给插件注入专用 logger（`Star.logger`）。更老的版本
-        # （市场沙箱会拿 4.26.x 之类的最低版本试加载）没有这个属性，直接用它
-        # 会 AttributeError，整个插件被判 import 失败。退到全局 logger 即可，
-        # 日志少一层按插件过滤，但功能不受影响。
-        if not getattr(self, "logger", None):
-            self.logger = logging.getLogger("astrbot")
+        # `Star.logger` 是插件专用 logger（`astrbot.plugin.<name>`），
+        # AstrBot 4.28 起由基类注入；本项目下限 4.30.0，可以直接用。
         base = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+        # 自己记下已经补写过 scene 的会话，避免去读适配器的私有属性。
+        self._scene_ready: dict[str, bool] = {}
         self.service = DanceCubeService(
             config=config,
             data_dir=base,
@@ -87,7 +84,7 @@ class DanceCube(star.Star):
             is_group=(message_type == MessageType.GROUP_MESSAGE),
             platform=self._platform(event),
             text=event.get_message_str() or "",
-            origin=getattr(event, "unified_msg_origin", "") or "",
+            origin=event.unified_msg_origin or "",
             raw=event,
         )
 
@@ -144,17 +141,20 @@ class DanceCube(star.Star):
     def _ensure_push_scene(self, origin: str) -> None:
         """给 qq_official 群会话补写 scene 缓存，绕过「必须收到群消息才能推」。
 
-        框架的 `send_by_session` 对群聊要求 `_session_scene[session_id] == "group"`，
-        而这个缓存只在收到群消息时才由适配器填充；服务器重启后群里没人说话，
+        框架的 qq_official 适配器要求先知道会话的 scene（群/频道/私聊），
+        而这个缓存只在收到对应消息时才由适配器填充；服务器重启后群里没人说话，
         定时推送就会被静默跳过（日志 `No cached msg_id ... skip`），
-        `send_message` 仍返回 True。`remember_session_scene()` 是公开方法
-        （AstrBot 4.29.4 起就有），所以这里自己补一次。
+        `send_message` 仍返回 True。
 
-        只在 scene **缺失**时补。框架已经记成别的场景说明它不认为这是群，
-        硬改会把消息发错地方，那种情况交给 `_push_target_ready` 按失败处理。
+        `remember_session_scene()` 是平台适配器的公开方法（AstrBot 4.29.4 起），
+        所以这里直接补一次，**不去读它的 `_session_scene` 私有属性**：适配器
+        内部结构变化时，私有属性可能随时改名，公开方法才是稳定契约。
+        补写成功后在 `self._scene_ready` 里记一笔，供 `_push_target_ready` 核对。
         任何异常都不影响发送本身——补不上就退回原来的行为。
         """
         try:
+            if self._scene_ready.get(origin):
+                return  # 本次运行已经补过，不用重复调
             parts = origin.split(":")
             if len(parts) < 3 or parts[1] != "GroupMessage":
                 return
@@ -164,23 +164,11 @@ class DanceCube(star.Star):
             inst = self.context.get_platform_inst(parts[0])
             if inst is None:
                 return  # 平台还没注册完，send_message 会返回 False
-            scenes = getattr(inst, "_session_scene", None)
-            if not isinstance(scenes, dict):
-                return  # 不是 qq_official 适配器，或者框架结构变了
-            current = scenes.get(session_id)
-            if current == "group":
-                return  # 已经有了，不用动
-            if current:
-                self.logger.warning(
-                    "[dancecube] 会话 %s 的 scene 已记为 %r，与消息类型对不上，不补写",
-                    origin,
-                    current,
-                )
-                return
             remember = getattr(inst, "remember_session_scene", None)
             if not callable(remember):
-                return
+                return  # 不是 qq_official 适配器，或者框架换了接口
             remember(session_id, "group")
+            self._scene_ready[origin] = True
             self.logger.info("[dancecube] 已补写群会话 scene：%s", origin)
         except Exception as e:  # noqa: BLE001
             self.logger.debug("[dancecube] 补写会话 scene 失败（忽略）：%s", safe_error(e))
@@ -189,21 +177,23 @@ class DanceCube(star.Star):
         """探测 qq_official 适配器是否已具备主动推送条件。
 
         发送前已经用 `_ensure_push_scene` 补过 scene，这里是事后核对：
-        补写失败或适配器结构变了，仍然当作失败抛出去让调度重试。
+        补写失败或适配器没有对应接口，仍然当作失败抛出去让调度重试。
 
         - 非 qq_official 的平台一律当成就绪（别的平台没有这个限制）
-        - 拿不到适配器或私有属性时也当成就绪（不因探测本身失败而阻塞推送）
-        - 群会话要求 scene 已缓存为 "group"；私聊/频道不受此限
+        - 拿不到适配器时也当成就绪（不因探测本身失败而阻塞推送）
+        - 群会话要求我们**自己补写成功过**；私聊/频道不受此限
+
+        判定依据是 `self._scene_ready`（补写成功时记的），不读适配器私有属性。
         """
         try:
             parts = origin.split(":")
             if len(parts) < 2:
                 return True
-            platform_id, msg_type = parts[0], parts[1]
+            msg_type = parts[1]
             if msg_type != "GroupMessage":
                 return True
 
-            inst = self.context.get_platform_inst(platform_id)
+            inst = self.context.get_platform_inst(parts[0])
             if inst is None:
                 return True  # 平台还没注册完，交给上层按失败处理
             name = ""
@@ -214,11 +204,8 @@ class DanceCube(star.Star):
             if "qq_official" not in name and "qqofficial" not in name:
                 return True
 
-            scenes = getattr(inst, "_session_scene", None)
-            if not isinstance(scenes, dict):
-                return True  # 结构对不上，不做判断
-            session_id = ":".join(parts[2:]) if len(parts) > 2 else ""
-            return scenes.get(session_id) == "group"
+            # 只认自己补写成功过的会话：不做私有属性探测
+            return bool(self._scene_ready.get(origin))
         except Exception:  # noqa: BLE001
             return True
 
@@ -267,12 +254,7 @@ class DanceCube(star.Star):
 
     async def terminate(self):
         self.service.terminate()
-        parent = getattr(super(), "terminate", None)
-        if parent is not None:
-            try:
-                await parent()
-            except Exception:  # noqa: BLE001
-                pass
+        await super().terminate()
 
     # ------------------------------------------------------------ 命令
     @filter.command("舞立方登录", alias={"dclogin"})
@@ -315,7 +297,7 @@ class DanceCube(star.Star):
             # is_at_or_wake_command 只在这几种情况下为真；全量消息模式下裸消息
             # 只会被这个 ALL filter 匹配到（is_wake=True 但该标志为假），必须放行，
             # 免得把群里的数字吃掉。
-            if not getattr(event, "is_at_or_wake_command", False):
+            if not event.is_at_or_wake_command:
                 return
         text = event.get_message_str() or ""
         if not self.service.code_stage(ctx, text):
