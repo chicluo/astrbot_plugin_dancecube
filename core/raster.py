@@ -17,10 +17,15 @@
 不支持、也不要用的：JPEG 解码、通道分离、色彩管理、任何动画格式。
 头像下载回来若是 JPEG，`Image.open` 会返回 None，由调用方退回首字母圆形。
 """
+import re
 import struct
 import zlib
 
 __all__ = ["Image", "ImageDraw", "ImageFont", "ImageFilter", "is_supported"]
+
+# alpha 通道里的连续段：全不透明 或 半透明（0 直接跳过）。
+# alpha_composite 用它把整段不透明像素一次性切片复制，只有半透明段才逐像素混合。
+_ALPHA_RUNS = re.compile(rb"\xff+|[^\x00\xff]+")
 
 
 # ==================================================================== PNG
@@ -865,36 +870,31 @@ class Image:
         b = im2.data
         out = bytearray(a)
         bw = im2.width
-        stride = bw * 4
         for y in range(h):
-            s = y * stride
-            row = b[s:s + stride]
-            # 整行全透明就跳过——背景光斑这类蒙版大部分是空的
-            alphas = row[3::4]
-            tail = alphas.lstrip(b"\x00")
-            if not tail:
-                continue
-            left = w - len(tail)
-            right = left + len(tail.rstrip(b"\x00"))
+            s = y * bw * 4
             ow = y * w * 4
-            for x in range(left, right):
-                j = (y * bw + x) * 4
-                sa = b[j + 3]
-                if sa == 0:
+            # 只扫源图前 w 列的 alpha；透明段直接被正则跳过
+            alpha = b[s + 3:s + w * 4:4]
+            for match in _ALPHA_RUNS.finditer(alpha):
+                lo, hi = match.span()
+                src = s + lo * 4
+                dst = ow + lo * 4
+                end = hi - lo
+                if alpha[lo] == 255:
+                    # 整段不透明：连 RGB+A 一起搬，比逐像素快得多
+                    out[dst:dst + end * 4] = b[src:src + end * 4]
                     continue
-                k = ow + x * 4
-                if sa == 255:
-                    out[k] = b[j]
-                    out[k + 1] = b[j + 1]
-                    out[k + 2] = b[j + 2]
-                    out[k + 3] = 255
-                    continue
-                ia = 255 - sa
-                out[k] = (out[k] * ia + b[j] * sa) // 255
-                out[k + 1] = (out[k + 1] * ia + b[j + 1] * sa) // 255
-                out[k + 2] = (out[k + 2] * ia + b[j + 2] * sa) // 255
-                da = out[k + 3]
-                out[k + 3] = da + sa - da * sa // 255
+                # 半透明段：逐像素混合，公式与原实现完全一致
+                for x in range(end):
+                    j = src + x * 4
+                    k = dst + x * 4
+                    sa = b[j + 3]
+                    ia = 255 - sa
+                    out[k] = (out[k] * ia + b[j] * sa) // 255
+                    out[k + 1] = (out[k + 1] * ia + b[j + 1] * sa) // 255
+                    out[k + 2] = (out[k + 2] * ia + b[j + 2] * sa) // 255
+                    da = out[k + 3]
+                    out[k + 3] = da + sa - da * sa // 255
         return cls(w, h, out)
 
     def filter(self, f):
